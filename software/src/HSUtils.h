@@ -123,6 +123,7 @@ namespace HS {
     SCREEN_STARS,
     SCREEN_ZIPS,
     SCREEN_BEATS,
+    SCREEN_TEESSIDE,
 
     SCREENSAVER_MODE_COUNT
   };
@@ -375,3 +376,4 @@ const int ProportionCV(const int cv_value, const int max_pixels, const int max_c
 
 void ZapScreensaver(const uint8_t stars = 0);
 void BeatCounterScreensaver();
+void TeessideSynthScreensaver();

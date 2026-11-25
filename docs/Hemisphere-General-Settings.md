@@ -23,6 +23,7 @@ Some are decorative, and some are informative. Options are:
 * Zips
 * Stars
 * Beats - clock beat/measure counter
+* Teesside - animated teessidesynth.club logo (default)
 
 ***
 

@@ -66,12 +66,13 @@ namespace HS {
   DigitalInputMap trigmap[ADC_CHANNEL_COUNT];
   CVInputMap cvmap[ADC_CHANNEL_COUNT];
   uint8_t trig_length = 10; // in ms, multiplier for HEMISPHERE_CLOCK_TICKS
-  uint8_t screensaver_mode = SCREEN_BEATS; // ScreensaverMode
+  uint8_t screensaver_mode = SCREEN_TEESSIDE; // ScreensaverMode
   const char * const ssmodes[SCREENSAVER_MODE_COUNT] = {
     "[blank]",
     "Meters", "Scope",
     "Zaps", "Stars", "Zips",
     "Beats",
+    "Teesside",
   };
 
   OC::menu::ScreenCursor<5> showhide_cursor;
@@ -926,4 +927,85 @@ void BeatCounterScreensaver() {
   gfxRect(80, y+8, 3, 3);
   // beats
   digits.PrintDigit(96, y, HS::clock_m.beat_count % 4 + 1);
+}
+
+// Full-cycle sine from the quarter-wave kShapeSine table.
+// phase: 0-1023 per cycle (wraps); returns -65535..65535
+static int32_t ScreensaverSine(uint32_t phase) {
+  const uint8_t idx = phase & 0xff;
+  switch ((phase >> 8) & 0x3) {
+    case 0: return HS::kShapeSine[idx];
+    case 1: return HS::kShapeSine[255 - idx];
+    case 2: return -HS::kShapeSine[idx];
+    default: return -HS::kShapeSine[255 - idx];
+  }
+}
+
+static void DrawScrollingWave(int center_y, int amplitude, uint32_t phase_offset, int phase_per_px) {
+  int prev_y = center_y;
+  for (int x = 0; x < 128; x += 2) {
+    const int y = center_y - ScreensaverSine(phase_offset + x * phase_per_px) * amplitude / 65535;
+    if (x > 0) gfxLine(x - 2, prev_y, x, y);
+    prev_y = y;
+  }
+}
+
+void TeessideSynthScreensaver() {
+  static constexpr char kText[] = "teessidesynth.club";
+  static constexpr int kTextLen = sizeof(kText) - 1;
+  static constexpr int kTextX = (128 - kTextLen * 6) / 2;
+  static constexpr int kTextY = 28;
+
+  static constexpr int kFrameX = 3, kFrameY = 19, kFrameW = 122, kFrameH = 26;
+  static constexpr int kPerimeter = 2 * (kFrameW - 1) + 2 * (kFrameH - 1);
+  static constexpr int kCometTail = 14;
+
+  const uint32_t t = millis();
+
+  // Oscilloscope-style waves above and below, with slowly breathing amplitude
+  const int top_amp = 3 + (ScreensaverSine(t / 8) + 65535) * 4 / 131070;
+  const int bottom_amp = 3 + (ScreensaverSine(t / 11 + 512) + 65535) * 4 / 131070;
+  DrawScrollingWave(9, top_amp, t / 3, 16);
+  DrawScrollingWave(55, bottom_amp, 0u - t / 4, 24);
+
+  gfxFrame(kFrameX, kFrameY, kFrameW, kFrameH, true);
+
+  // Two comets chasing each other around the frame
+  for (int comet = 0; comet < 2; ++comet) {
+    const uint32_t head = t / 10 + comet * (kPerimeter / 2);
+    for (int k = 0; k < kCometTail; ++k) {
+      if (k > 5 && (k & 1)) continue; // sparser tail fades out
+      const int p = (head + kPerimeter - k) % kPerimeter;
+      int x, y;
+      if (p < kFrameW - 1) {
+        x = kFrameX + p;
+        y = kFrameY;
+      } else if (p < kFrameW - 1 + kFrameH - 1) {
+        x = kFrameX + kFrameW - 1;
+        y = kFrameY + (p - (kFrameW - 1));
+      } else if (p < 2 * (kFrameW - 1) + kFrameH - 1) {
+        x = kFrameX + kFrameW - 1 - (p - (kFrameW - 1 + kFrameH - 1));
+        y = kFrameY + kFrameH - 1;
+      } else {
+        x = kFrameX;
+        y = kFrameY + kFrameH - 1 - (p - (2 * (kFrameW - 1) + kFrameH - 1));
+      }
+      gfxPixel(x, y);
+    }
+  }
+
+  // Wavy text: each character bobs on a travelling sine
+  char glyph[2] = {0, 0};
+  for (int i = 0; i < kTextLen; ++i) {
+    glyph[0] = kText[i];
+    const int bob = ScreensaverSine(t / 2 + i * 56) * 3 / 65535;
+    gfxPrint(kTextX + i * 6, kTextY + bob, glyph);
+  }
+
+  // Periodic shimmer sweeping across the text
+  const int sweep_x = static_cast<int>(t % 3000) * 160 / 3000 - 16;
+  const int shimmer_left = constrain(sweep_x, kFrameX + 1, kFrameX + kFrameW - 2);
+  const int shimmer_right = constrain(sweep_x + 4, kFrameX + 1, kFrameX + kFrameW - 2);
+  if (shimmer_right > shimmer_left)
+    gfxInvert(shimmer_left, kFrameY + 2, shimmer_right - shimmer_left, kFrameH - 4);
 }

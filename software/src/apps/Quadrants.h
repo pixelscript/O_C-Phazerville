@@ -1801,6 +1801,9 @@ void AppQuadrants::DrawScreensaver() const {
     case SCREEN_BEATS:
         BeatCounterScreensaver();
         break;
+    case SCREEN_TEESSIDE:
+        TeessideSynthScreensaver();
+        break;
     default: break; // blank screen
     }
 }
