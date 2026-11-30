@@ -38,6 +38,8 @@ public:
     Post(tape::Command{type, (uint8_t)track, arg});
   }
 
+  static constexpr uint32_t kResetBit = 1u << 8;  // Trigger(kResetBit): reset loops
+
   // Any context (ISR-safe): request CMD_ACTION on tracks in `mask`
   void Trigger(uint32_t mask) {
     __atomic_fetch_or(&pending_actions_, mask, __ATOMIC_RELAXED);
@@ -97,6 +99,7 @@ public:
     for (int k = 0; k < tape::kTracks; ++k) {
       if (actions & (1u << k)) engine_.Apply(tape::Command{tape::CMD_ACTION, (uint8_t)k, 1});  // from a trigger
     }
+    if (actions & kResetBit) engine_.Apply(tape::Command{tape::CMD_RESET_LOOPS, 0, 0});
 
     audio_block_t *in_l = receiveReadOnly(0);
     audio_block_t *in_r = receiveReadOnly(1);

@@ -68,11 +68,12 @@ public:
   int stutter_pos_[4] = {-1, -1, -1, -1};  // window index, -1 = auto
   float track_speed_[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   bool track_rev_[4] = {false, false, false, false};
-  int track_cursor_ = 0, track_scroll_ = 0;
+  int track_row_ = 0, track_col_ = 0, track_scroll_ = 0;  // col: 0 value, 1 CV box
 
   // ---- tape page: global character, percent (order = tape::TapeFx)
   int fx_[tape::FX_COUNT] = {0, 0, 0, 0, 0, 0, 100, 0, 0, 0};
-  int fx_cursor_ = 0, fx_scroll_ = 0;
+  int fx_row_ = 0, fx_col_ = 0, fx_scroll_ = 0;  // row 0 = global speed, then tape::TapeFx
+  bool amt_edit_ = false;  // right push on a CV box: editing its amount (shown in the header)
 
   // ---- CV page: what each of the 8 inputs controls
   enum CvDest : uint8_t {
@@ -85,18 +86,35 @@ public:
     CVD_COUNT = CVD_CHANCE + 4
   };
   static constexpr int kCvIns = 8;
-  int cv_map_[kCvIns] = {CVD_SPEED, CVD_FX + tape::FX_WOW, CVD_FX + tape::FX_TONE,
-                         CVD_FX + tape::FX_DRIVE, CVD_LEVEL, CVD_LEVEL + 1, CVD_LEVEL + 2,
-                         CVD_LEVEL + 3};
-  int cv_cursor_ = 0, cv_scroll_ = 0;
+  // Every value that can be modulated has its own CV box, as in Phazerville:
+  // a source (CV1-8, or none) and an amount (-100..+100%). One input can
+  // drive any number of values.
+  struct CvAssign { int8_t src; int16_t amt; };  // src 0 = none; amt -500..+500 %
+  CvAssign cv_[CVD_COUNT];
+  int cv_scroll_ = 0;  // CV In overview page
+
+  // nothing is modulated until you assign it
+  void InitCvDefaults() {
+    for (int d = 0; d < CVD_COUNT; ++d) cv_[d] = CvAssign{0, 100};
+  }
   volatile float cv_volts_[kCvIns] = {};  // last readings, for the CV page
 
   // ---- settings (SD persistence comes in phase 7)
   enum ClockSource : uint8_t { SRC_ANY, SRC_DIN, SRC_USB, SRC_HOST, SRC_COUNT };
   enum Setting : uint8_t {
     SET_QUANTIZE, SET_BEATS, SET_CLOCK_SRC, SET_FOLLOW, SET_MONITOR,
-    SET_SPEED_MODE, SET_MOTOR, SET_OUTS, SET_LENGTH, SET_TRIG, SET_COUNT
+    SET_SPEED_MODE, SET_MOTOR, SET_OUTS, SET_LENGTH, SET_TRIG,
+    SET_RESET_IN, SET_RESET_TO, SET_RESTART, SET_COUNT
   };
+  // getting back in line: a CV input that resets every loop, what a reset
+  // does, and an automatic reset every N bars of MIDI clock
+  int reset_in_ = 0;           // 0 = off, 1..8 = CV input
+  bool reset_as_played_ = false;
+  int restart_ = 0;            // index into kRestartBars
+  static constexpr int kRestartBars[] = {0, 1, 2, 4, 8};
+  static constexpr int kRestartOptions = 5;
+  bool reset_high_ = false;    // reset input above threshold (core ISR)
+  volatile bool reset_fired_ = false;
   bool fit_length_ = false;    // free loops rounded to the first loop (else own length)
   bool trig_quantize_ = false; // TR1-4 wait for the grid (else immediate)
   bool outs_trig_ = false;     // CV outs 5-8: loop ramps (false) or loop-start triggers
@@ -132,7 +150,7 @@ public:
 
   // ---- UI state
   Page page_ = PAGE_DECK;
-  Page last_page_ = PAGE_TRACK;  // where holding right push on the deck returns to
+  Page last_menu_ = PAGE_TRACK;  // the menu page right push on the deck opens
   int selected_ = 0;
   bool muted_[kTracks] = {false, false, false, false};
   int level_[kTracks] = {100, 100, 100, 100};  // percent
@@ -198,6 +216,8 @@ public:
     Post(tape::CMD_MONITOR, 0, monitor_);
     Post(tape::CMD_FIT_LENGTH, 0, fit_length_);
     Post(tape::CMD_TRIG_QUANTIZE, 0, trig_quantize_);
+    Post(tape::CMD_RESET_MODE, 0, reset_as_played_);
+    Post(tape::CMD_RESTART_BARS, 0, kRestartBars[restart_]);
     PushMotor();
     PushSpeed();
     for (int i = 0; i < tape::FX_COUNT; ++i) Post(tape::CMD_FX, i, fx_[i] * 10);
@@ -223,12 +243,14 @@ public:
     SD.remove(kSettingsPath);
     File f = SD.open(kSettingsPath, FILE_WRITE);
     if (!f) return;
+    f.print("version 2\n");
     f.printf("quantize %d\nbeats %d\nclock %d\nfollow %d\nmonitor %d\n",
              quantize_, beats_, clock_src_, follow_ ? 1 : 0, monitor_ ? 1 : 0);
     f.printf("speedmode %d\nmotor %d\nouts %d\n", speed_mode_, motor_, outs_trig_ ? 1 : 0);
     f.printf("fitlength %d\ntrigq %d\n", fit_length_ ? 1 : 0, trig_quantize_ ? 1 : 0);
-    f.print("cvmap");
-    for (int i = 0; i < kCvIns; ++i) f.printf(" %d", cv_map_[i]);
+    f.printf("resetin %d\nresetto %d\nrestart %d\n", reset_in_, reset_as_played_ ? 1 : 0, restart_);
+    f.print("cv");
+    for (int d = 0; d < CVD_COUNT; ++d) f.printf(" %d %d", cv_[d].src, cv_[d].amt);
     f.print("\ntracks2");
     for (int k = 0; k < kTracks; ++k)
       f.printf(" %d %d %d %d", (int)lroundf(track_speed_[k] * 1000.0f), track_rev_[k] ? 1 : 0,
@@ -246,12 +268,22 @@ public:
     if (!SDcard_Ready) return;
     File f = SD.open(kSettingsPath, FILE_READ);
     if (!f) return;
-    char line[96];
+    // CV boxes are only taken from version 2 files: older ones held the old
+    // default assignments, and now nothing is modulated by default
+    int version = 1;
+    bool have_cv = false;
+    CvAssign cv_read[CVD_COUNT];
+    for (int d = 0; d < CVD_COUNT; ++d) cv_read[d] = CvAssign{0, 100};
+    char line[256];
     while (f.available()) {
       const size_t n = f.readBytesUntil('\n', line, sizeof(line) - 1);
       line[n] = 0;
       int v = 0;
-      if (sscanf(line, "quantize %d", &v) == 1) quantize_ = constrain(v, 0, (int)tape::Q_COUNT - 1);
+      if (sscanf(line, "version %d", &v) == 1) version = v;
+      else if (sscanf(line, "resetin %d", &v) == 1) reset_in_ = constrain(v, 0, kCvIns);
+      else if (sscanf(line, "resetto %d", &v) == 1) reset_as_played_ = v != 0;
+      else if (sscanf(line, "restart %d", &v) == 1) restart_ = constrain(v, 0, kRestartOptions - 1);
+      else if (sscanf(line, "quantize %d", &v) == 1) quantize_ = constrain(v, 0, (int)tape::Q_COUNT - 1);
       else if (sscanf(line, "beats %d", &v) == 1) beats_ = constrain(v, 1, 16);
       else if (sscanf(line, "clock %d", &v) == 1) clock_src_ = constrain(v, 0, (int)SRC_COUNT - 1);
       else if (sscanf(line, "follow %d", &v) == 1) follow_ = v != 0;
@@ -270,11 +302,14 @@ public:
           p += used;
         }
       } else if (!strncmp(line, "cvmap", 5)) {
-        const char *p = line + 5;
-        for (int i = 0; i < kCvIns; ++i) {
-          int used = 0;
-          if (sscanf(p, " %d%n", &v, &used) != 1) break;
-          cv_map_[i] = constrain(v, 0, (int)CVD_COUNT - 1);
+        // the old one-input-one-destination format: dropped
+      } else if (!strncmp(line, "cv ", 3)) {
+        const char *p = line + 2;
+        have_cv = true;
+        for (int d = 0; d < CVD_COUNT; ++d) {
+          int src, amt, used = 0;
+          if (sscanf(p, " %d %d%n", &src, &amt, &used) != 2) break;
+          cv_read[d] = CvAssign{(int8_t)constrain(src, 0, kCvIns), (int16_t)constrain(amt, -500, 500)};
           p += used;
         }
       } else if (!strncmp(line, "tracks2", 7)) {
@@ -301,6 +336,9 @@ public:
       }
     }
     f.close();
+    if (version >= 2 && have_cv) {
+      for (int d = 0; d < CVD_COUNT; ++d) cv_[d] = cv_read[d];
+    }
   }
 
   // Tapes page rows: "save new", then saved tapes newest first
@@ -390,73 +428,150 @@ public:
     files_.Ack();
   }
 
-  // ---- list pages (track, tape): label on the left, value on the right
-  static void DrawRow(int row, const char *label, const char *value, bool selected, int bar = -1) {
+  int TrackItems() const { return mod_[selected_] == tape::MOD_STUTTER ? 6 : mod_[selected_] ? 5 : 4; }
+
+  // CV destination of a track-page row (selected track), or -1
+  int TrackRowDest(int row) const {
+    const int t = selected_;
+    switch (row) {
+      case TI_LEVEL: return CVD_LEVEL + t;
+      case TI_SPEED: return CVD_TSPEED + t;
+      case TI_P1: return mod_[t] == tape::MOD_STUTTER ? -1 : CVD_CHANCE + t;
+      case TI_P2: return CVD_STUTTER + t;
+      default: return -1;
+    }
+  }
+  int FxRowDest(int row) const { return row == 0 ? (int)CVD_SPEED : CVD_FX + row - 1; }
+  static constexpr int kFxRows = 1 + tape::FX_COUNT;
+
+  // cursor stops in a row: the value, then the CV source, then its amount
+  int Stops(int dest) const { return dest < 0 ? 1 : 2; }  // the value, then its CV box
+
+  void MoveCursor(bool track_page, int delta) {
+    int &row = track_page ? track_row_ : fx_row_;
+    int &col = track_page ? track_col_ : fx_col_;
+    int &scroll = track_page ? track_scroll_ : fx_scroll_;
+    const int rows = track_page ? TrackItems() : kFxRows;
+    auto dest = [&](int r) { return track_page ? TrackRowDest(r) : FxRowDest(r); };
+    for (; delta > 0; --delta) {
+      if (col + 1 < Stops(dest(row))) ++col;
+      else if (row + 1 < rows) { ++row; col = 0; }
+    }
+    for (; delta < 0; ++delta) {
+      if (col > 0) --col;
+      else if (row > 0) { --row; col = Stops(dest(row)) - 1; }
+    }
+    if (row >= rows) { row = rows - 1; col = 0; }
+    if (col >= Stops(dest(row))) col = Stops(dest(row)) - 1;
+    if (row < scroll) scroll = row;
+    if (row >= scroll + 5) scroll = row - 4;
+    if (scroll > 0 && scroll + 5 > rows) scroll = rows > 5 ? rows - 5 : 0;
+  }
+
+  // R encoder on a CV box: picks the source, or the amount while editing it
+  void EditCvBox(int dest, int delta) {
+    CvAssign &a = cv_[dest];
+    if (amt_edit_) {
+      // finer near zero, coarser further out, so +/-500% is quick to reach
+      for (int n = delta < 0 ? -delta : delta; n > 0; --n) {
+        const int mag = a.amt < 0 ? -a.amt : a.amt;
+        const bool out = (delta > 0) == (a.amt >= 0);  // moving away from zero
+        const int step = (out ? mag : mag - 1) < 100 ? 5 : (out ? mag : mag - 1) < 200 ? 10 : 25;
+        a.amt = (int16_t)constrain(a.amt + (delta > 0 ? step : -step), -500, 500);
+      }
+    } else {
+      a.src = (int8_t)constrain(a.src + delta, 0, kCvIns);
+    }
+    MarkDirty();
+  }
+
+  // The CV box being edited (cursor on a box on the track / FX page), or -1
+  int CursorBox() const {
+    if (page_ == PAGE_TRACK && track_col_ == 1) return TrackRowDest(track_row_);
+    if (page_ == PAGE_FX && fx_col_ == 1) return FxRowDest(fx_row_);
+    return -1;
+  }
+
+  // label | value (bar or text) | CV box, as in Phazerville: the input's
+  // number as a small icon (blank until assigned) and a vertical line showing
+  // the modulation coming in right now
+  static constexpr int kValueX = 52, kBoxX = 112;
+
+  void DrawModRow(int row, const char *label, const char *text, int bar, int dest, int sel_col) const {
     const int y = 13 + row * 10;
     graphics.setPrintPos(2, y);
     graphics.print(label);
-    if (bar >= 0) {  // percentage as a bar
-      graphics.drawFrame(70, y, 52, 7);
-      if (bar > 0) graphics.drawRect(71, y + 1, bar * 50 / 100, 5);
+    if (bar >= 0) {
+      graphics.drawFrame(kValueX, y, 52, 7);
+      if (bar > 0) graphics.drawRect(kValueX + 1, y + 1, bar * 50 / 100, 5);
     } else {
-      graphics.setPrintPos(70, y);
-      graphics.print(value);
+      graphics.setPrintPos(kValueX, y);
+      graphics.print(text);
     }
-    if (selected) graphics.invertRect(0, y - 1, 128, 9);
+    if (dest >= 0) {
+      const CvAssign &a = cv_[dest];
+      if (a.src) {
+        graphics.drawBitmap8(kBoxX, y, 8, PARAM_MAP_ICONS + 8 * a.src);
+        // ~4 px per volt (after the amount), up for positive, down for negative
+        const float v = cv_volts_[a.src - 1] * a.amt * 0.01f;
+        const int h = constrain((int)lroundf(v * 4.0f), -9, 9);
+        if (h) graphics.drawLine(kBoxX + 7, y + 4, kBoxX + 7, y + 4 - h);
+      } else if (sel_col == 1) {
+        graphics.drawFrame(kBoxX, y, 7, 7);  // an empty box, to show where it is
+      }
+    }
+    if (sel_col == 0) graphics.invertRect(0, y - 1, dest >= 0 ? kBoxX - 2 : 128, 9);
+    if (sel_col == 1) graphics.invertRect(kBoxX - 1, y - 1, 10, 9);
   }
 
-  int TrackItems() const { return mod_[selected_] == tape::MOD_STUTTER ? 6 : mod_[selected_] ? 5 : 4; }
+  static void MoreBelow() {
+    graphics.drawLine(122, 60, 125, 63);
+    graphics.drawLine(125, 63, 128, 60);
+  }
 
   void DrawTrackPage() const {
     static const char *const mods[tape::MOD_COUNT] = {"off", "scramble", "stutter"};
     const int t = selected_;
-    graphics.setPrintPos(64, 1);
-    graphics.print((char)("ABXY"[t]));
-    const tape::Track *tr = Trk(t);
-    if (tr && tr->visible() && tr->length) {
-      graphics.print(" ");
-      PrintSeconds(tr->length);
-    } else {
-      graphics.print(" empty");
-    }
     char buf[12];
-    for (int row = 0; row < 5; ++row) {
-      const int i = track_scroll_ + row;
+    for (int r = 0; r < 5; ++r) {
+      const int i = track_scroll_ + r;
       if (i >= TrackItems()) break;
-      const bool sel = i == track_cursor_;
+      const int sel = i == track_row_ ? track_col_ : -1;
+      const int dest = TrackRowDest(i);
       switch (i) {
-        case TI_LEVEL: DrawRow(row, "Level", nullptr, sel, level_[t]); break;
+        case TI_LEVEL: DrawModRow(r, "Level", nullptr, level_[t], dest, sel); break;
         case TI_SPEED:
           FormatSpeed(buf, sizeof(buf), track_speed_[t]);
-          DrawRow(row, "Speed", buf, sel);
+          DrawModRow(r, "Speed", buf, -1, dest, sel);
           break;
-        case TI_REVERSE: DrawRow(row, "Reverse", track_rev_[t] ? "on" : "off", sel); break;
-        case TI_MOD: DrawRow(row, "Modifier", mods[mod_[t]], sel); break;
+        case TI_REVERSE: DrawModRow(r, "Reverse", track_rev_[t] ? "on" : "off", -1, dest, sel); break;
+        case TI_MOD: DrawModRow(r, "Modifier", mods[mod_[t]], -1, dest, sel); break;
         case TI_P1:
           if (mod_[t] == tape::MOD_STUTTER) {
             snprintf(buf, sizeof(buf), "1/%d", 1 << stutter_div_[t]);
-            DrawRow(row, "Window", buf, sel);
+            DrawModRow(r, "Window", buf, -1, dest, sel);
           } else {
-            DrawRow(row, "Chance", nullptr, sel, mod_amt_[t]);
+            DrawModRow(r, "Chance", nullptr, mod_amt_[t], dest, sel);
           }
           break;
         case TI_P2:
           if (stutter_pos_[t] < 0) snprintf(buf, sizeof(buf), "auto");
-          else snprintf(buf, sizeof(buf), "%d of %d", stutter_pos_[t] + 1, 1 << stutter_div_[t]);
-          DrawRow(row, "Position", buf, sel);
+          else snprintf(buf, sizeof(buf), "%d/%d", stutter_pos_[t] + 1, 1 << stutter_div_[t]);
+          DrawModRow(r, "Position", buf, -1, dest, sel);
           break;
       }
     }
-    if (track_scroll_ + 5 < TrackItems()) {  // more below
-      graphics.drawLine(122, 60, 125, 63);
-      graphics.drawLine(125, 63, 128, 60);
-    }
+    if (track_scroll_ + 5 < TrackItems()) MoreBelow();
   }
 
   void EditTrack(int delta) {
     MarkDirty();
     const int t = selected_;
-    switch (track_cursor_) {
+    if (track_col_ > 0) {
+      EditCvBox(TrackRowDest(track_row_), delta);
+      return;
+    }
+    switch (track_row_) {
       case TI_LEVEL:
         level_[t] = constrain(level_[t] + delta * 5, 0, 100);
         Post(tape::CMD_LEVEL, t, level_[t] * tape::kUnity / 100);
@@ -494,7 +609,7 @@ public:
   // ---- CV page
   static void CvDestName(int d, char *buf, size_t n) {
     static const char *const fx[tape::FX_COUNT] = {
-      "Wow", "Flutter", "Drive", "Tone", "Hiss", "Dropouts", "Feedback", "Gen loss", "Bits", "Rate"
+      "Wow", "Flutter", "Drive", "Darkness", "Hiss", "Dropouts", "Feedback", "Fade", "Bits", "Rate"
     };
     if (d == CVD_OFF) snprintf(buf, n, "-");
     else if (d == CVD_SPEED) snprintf(buf, n, "Speed");
@@ -505,46 +620,62 @@ public:
     else snprintf(buf, n, "Chance %c", "ABXY"[d - CVD_CHANCE]);
   }
 
+  // Read-only overview: what's coming in on each input and what it drives.
+  // (Assign CVs in the boxes next to each value on the Track / Tape FX pages.)
   void DrawCvPage() const {
     char buf[16];
-    for (int row = 0; row < 5; ++row) {
-      const int i = cv_scroll_ + row;
+    for (int r = 0; r < 5; ++r) {
+      const int i = cv_scroll_ + r;
       if (i >= kCvIns) break;
-      const int y = 13 + row * 10;
+      const int y = 13 + r * 10;
       graphics.setPrintPos(2, y);
       graphics.print("CV");
       graphics.print(i + 1);
-      CvDestName(cv_map_[i], buf, sizeof(buf));
-      graphics.setPrintPos(26, y);
-      graphics.print(buf);
       // live input, -5..+5 V around a centre tick
       const int v = constrain((int)lroundf(cv_volts_[i] * 2.0f), -10, 10);
-      graphics.drawVLine(116, y, 7);
-      if (v > 0) graphics.drawRect(117, y + 2, v, 3);
-      if (v < 0) graphics.drawRect(116 + v, y + 2, -v, 3);
-      if (i == cv_cursor_) graphics.invertRect(0, y - 1, 104, 9);
+      graphics.drawVLine(31, y, 7);
+      if (v > 0) graphics.drawRect(32, y + 2, v, 3);
+      if (v < 0) graphics.drawRect(31 + v, y + 2, -v, 3);
+      int first = -1, count = 0;
+      for (int d = CVD_SPEED; d < CVD_COUNT; ++d) {
+        if (cv_[d].src == i + 1) {
+          if (first < 0) first = d;
+          ++count;
+        }
+      }
+      graphics.setPrintPos(46, y);
+      if (first < 0) {
+        graphics.print("-");
+      } else {
+        CvDestName(first, buf, sizeof(buf));
+        graphics.print(buf);
+        if (count > 1) {
+          graphics.print(" +");
+          graphics.print(count - 1);
+        }
+      }
     }
-    if (cv_scroll_ + 5 < kCvIns) {
-      graphics.drawLine(122, 60, 125, 63);
-      graphics.drawLine(125, 63, 128, 60);
-    }
+    if (cv_scroll_ + 5 < kCvIns) MoreBelow();
   }
 
   void DrawFxPage() const {
     static const char *const labels[tape::FX_COUNT] = {
-      "Wow", "Flutter", "Drive", "Tone", "Hiss", "Dropouts", "Feedback", "Gen loss",
-      "Bits", "Rate"
+      "Wow", "Flutter", "Drive", "Darkness", "Hiss", "Dropouts", "Feedback", "Fade", "Bits", "Rate"
     };
-    constexpr int kRows = 5;
-    for (int row = 0; row < kRows; ++row) {
-      const int i = fx_scroll_ + row;
-      if (i >= tape::FX_COUNT) break;
-      DrawRow(row, labels[i], nullptr, i == fx_cursor_, fx_[i]);
+    char buf[10];
+    for (int r = 0; r < 5; ++r) {
+      const int i = fx_scroll_ + r;
+      if (i >= kFxRows) break;
+      const int sel = i == fx_row_ ? fx_col_ : -1;
+      if (i == 0) {  // the global tape speed (same as the deck's left encoder)
+        FormatSpeed(buf + 1, sizeof(buf) - 1, speed_mag_);
+        buf[0] = reverse_ ? '<' : ' ';
+        DrawModRow(r, "Speed", buf, -1, FxRowDest(i), sel);
+      } else {
+        DrawModRow(r, labels[i - 1], nullptr, fx_[i - 1], FxRowDest(i), sel);
+      }
     }
-    if (fx_scroll_ + kRows < tape::FX_COUNT) {  // more below
-      graphics.drawLine(122, 60, 125, 63);
-      graphics.drawLine(125, 63, 128, 60);
-    }
+    if (fx_scroll_ + 5 < kFxRows) MoreBelow();
   }
 
   // ---- varispeed
@@ -632,11 +763,16 @@ public:
   void ProcessCv(OC::IOFrame *io) {
     const auto &pv = io->cv.pitch_values;
     tape::Mods m;
+    float volts[kCvIns];
     for (int i = 0; i < kCvIns; ++i) {
-      const float v = Volts(pv[i], 0.03f);
-      cv_volts_[i] = v;
-      const int d = cv_map_[i];
-      if (d == CVD_OFF || v == 0.0f) continue;
+      volts[i] = Volts(pv[i], 0.03f);
+      cv_volts_[i] = volts[i];
+    }
+    for (int d = CVD_SPEED; d < CVD_COUNT; ++d) {
+      const CvAssign a = cv_[d];
+      if (!a.src) continue;
+      const float v = volts[a.src - 1] * a.amt * 0.01f;
+      if (v == 0.0f) continue;
       if (d == CVD_SPEED) m.speed_mul *= exp2f(v);                       // 1 V/oct
       else if (d < CVD_LEVEL) m.fx_add[d - CVD_FX] += (int32_t)(v * 200.0f);  // 5 V = full
       else if (d < CVD_TSPEED) m.level_add[d - CVD_LEVEL] += (int32_t)(v * 0.2f * tape::kUnity);
@@ -645,6 +781,18 @@ public:
       else m.chance_add[d - CVD_CHANCE] += (int32_t)(v * 0.2f * tape::kUnity);
     }
     deck_->SetCv(m);
+
+    // reset input: rising edge above 1 V (falls back below 0.5 V to re-arm)
+    if (reset_in_) {
+      const float v = pv[reset_in_ - 1] * (1.0f / kVolt);
+      if (!reset_high_ && v > 1.0f) {
+        reset_high_ = true;
+        deck_->Trigger(AudioTapeDeck::kResetBit);
+        reset_fired_ = true;
+      } else if (reset_high_ && v < 0.5f) {
+        reset_high_ = false;
+      }
+    }
 
     const tape::TapeEngine &e = deck_->engine();
     const uint32_t tick = io->tick;
@@ -702,7 +850,8 @@ public:
   void DrawSettings() const {
     static const char *const labels[SET_COUNT] = {
       "Quantize", "Beats/bar", "Clock in", "MIDI start", "Monitor in",
-      "Speed knob", "Motor", "Outs 5-8", "Loop length", "Trig timing"
+      "Speed knob", "Motor", "Outs 5-8", "Loop length", "Trig timing",
+      "Reset in", "Reset to", "Restart"
     };
     static const char *const sources[SRC_COUNT] = {"any", "DIN", "USB dev", "USB host"};
     static const char *const speed_modes[SPEED_MODE_COUNT] = {"smooth", "semitone", "ratios"};
@@ -726,6 +875,15 @@ public:
         case SET_OUTS: graphics.print(outs_trig_ ? "loop trig" : "loop ramp"); break;
         case SET_LENGTH: graphics.print(fit_length_ ? "fit 1st" : "own"); break;
         case SET_TRIG: graphics.print(trig_quantize_ ? "quantized" : "immediate"); break;
+        case SET_RESET_IN:
+          if (reset_in_) { graphics.print("CV"); graphics.print(reset_in_); }
+          else graphics.print("off");
+          break;
+        case SET_RESET_TO: graphics.print(reset_as_played_ ? "as played" : "top"); break;
+        case SET_RESTART:
+          if (restart_) { graphics.print(kRestartBars[restart_]); graphics.print(restart_ == 1 ? " bar" : " bars"); }
+          else graphics.print("off");
+          break;
       }
       if (i == set_cursor_) graphics.invertRect(0, y - 1, 128, 9);
     }
@@ -774,6 +932,17 @@ public:
       case SET_TRIG:
         trig_quantize_ = delta > 0;
         Post(tape::CMD_TRIG_QUANTIZE, 0, trig_quantize_);
+        break;
+      case SET_RESET_IN:
+        reset_in_ = constrain(reset_in_ + delta, 0, kCvIns);
+        break;
+      case SET_RESET_TO:
+        reset_as_played_ = delta > 0;
+        Post(tape::CMD_RESET_MODE, 0, reset_as_played_);
+        break;
+      case SET_RESTART:
+        restart_ = constrain(restart_ + delta, 0, kRestartOptions - 1);
+        Post(tape::CMD_RESTART_BARS, 0, kRestartBars[restart_]);
         break;
     }
   }
@@ -856,20 +1025,38 @@ public:
     graphics.print("s");
   }
 
+  // Menu pages: a row of tabs (A / B step through them), the current one
+  // inverted. While a CV amount is being edited, the header shows it instead.
+  void DrawTabs() const {
+    const int box = CursorBox();
+    if (amt_edit_ && box >= 0) {
+      const CvAssign &a = cv_[box];
+      char buf[20];
+      snprintf(buf, sizeof(buf), "CV%d  %+d%%", a.src, a.amt);
+      graphics.setPrintPos(64 - (int)strlen(buf) * 3, 1);
+      graphics.print(buf);
+      graphics.invertRect(0, 0, 128, 10);
+      return;
+    }
+    char track_tab[6] = "TR A";
+    track_tab[3] = "ABXY"[selected_];
+    const char *const tabs[PAGE_COUNT] = {"", track_tab, "FX", "CV", "SD", "SET", "SYS"};
+    int x = 1;
+    for (int p = PAGE_TRACK; p < PAGE_COUNT; ++p) {
+      const int w = (int)strlen(tabs[p]) * 6;
+      graphics.setPrintPos(x, 1);
+      graphics.print(tabs[p]);
+      if (p == page_) graphics.invertRect(x - 1, 0, w + 1, 10);
+      x += w + 4;
+    }
+    graphics.drawHLine(0, 10, 128);
+  }
+
   void DrawHeader() const {
     graphics.setPrintPos(1, 1);
-    if (page_ == PAGE_SYSTEM) {
-      graphics.print("SYSTEM");
-    } else if (page_ == PAGE_TRACK) {
-      graphics.print("TRACK");
-    } else if (page_ == PAGE_FX) {
-      graphics.print("TAPE FX");
-    } else if (page_ == PAGE_TAPES) {
-      graphics.print("TAPES");
-    } else if (page_ == PAGE_CV) {
-      graphics.print("CV IN");
-    } else if (page_ == PAGE_SETTINGS) {
-      graphics.print("SETTINGS");
+    if (page_ != PAGE_DECK) {
+      DrawTabs();
+      return;
     } else if (!deck_) {
       graphics.print("TAPE");
     } else {
@@ -1012,6 +1199,30 @@ public:
     if (deck_) deck_->Post(type, track, arg);
   }
 
+  void CloseMenu() {
+    if (page_ != PAGE_DECK) last_menu_ = page_;
+    page_ = PAGE_DECK;
+    amt_edit_ = false;
+  }
+
+  // In the menu: A / B step through the pages, X / Y through the tracks
+  void OnMenuButton(int b, const UI::Event &event) {
+    if (event.type != UI::EVENT_BUTTON_PRESS) return;
+    if (event.mask & OC::CONTROL_BUTTON_Z) {
+      z_combo_ = true;  // not a Z action either
+      return;
+    }
+    amt_edit_ = false;
+    constexpr int kMenuPages = PAGE_COUNT - 1;
+    if (b < 2) {
+      const int p = (page_ - 1 + (b ? 1 : kMenuPages - 1)) % kMenuPages;
+      page_ = static_cast<Page>(p + 1);
+    } else {
+      selected_ = (selected_ + (b == 3 ? 1 : kTracks - 1)) % kTracks;
+      if (page_ == PAGE_TRACK) MoveCursor(true, 0);  // its CV boxes may differ
+    }
+  }
+
   void OnTrackButton(int t, const UI::Event &event) {
     const bool z_held = event.mask & OC::CONTROL_BUTTON_Z;
     if (event.type == UI::EVENT_BUTTON_PRESS) {
@@ -1025,6 +1236,7 @@ public:
         Toast(toast_buf_);
       } else {
         selected_ = t;
+        if (page_ == PAGE_TRACK) MoveCursor(true, 0);  // its CV boxes may differ
       }
     } else if (event.type == UI::EVENT_BUTTON_LONG_PRESS && !z_held) {
       muted_[t] = !muted_[t];
@@ -1037,9 +1249,11 @@ public:
 constexpr const char *AppTape::kBootNames[];
 constexpr int AppTape::kMotorRate[];
 constexpr float AppTape::kRatios[];
+constexpr int AppTape::kRestartBars[];
 
 FLASHMEM void AppTape::Init() {
   last_us_ = micros();
+  InitCvDefaults();
   LoadSettings();
   SetupAudio();
   if (deck_) files_.Init(deck_, kSampleRate);
@@ -1059,6 +1273,11 @@ void AppTape::Loop() {
     files_.Step();
     if (files_.state() == tape::TapeFiles::LOAD_DONE) ApplyLoadedSession();
     if (settings_dirty_ && !files_.busy() && millis() - settings_changed_ > 3000) SaveSettings();
+  }
+
+  if (reset_fired_) {
+    reset_fired_ = false;
+    Toast("RESET");
   }
 
   // latch trigger edges into short display flashes
@@ -1109,10 +1328,16 @@ void AppTape::Process(OC::IOFrame *ioframe) {
 
 FLASHMEM void AppTape::HandleButtonEvent(const UI::Event &event) {
   switch (event.control) {
-    case OC::CONTROL_BUTTON_A: OnTrackButton(0, event); break;
-    case OC::CONTROL_BUTTON_B: OnTrackButton(1, event); break;
-    case OC::CONTROL_BUTTON_X: OnTrackButton(2, event); break;
-    case OC::CONTROL_BUTTON_Y: OnTrackButton(3, event); break;
+    case OC::CONTROL_BUTTON_A:
+    case OC::CONTROL_BUTTON_B:
+    case OC::CONTROL_BUTTON_X:
+    case OC::CONTROL_BUTTON_Y: {
+      const int t = event.control == OC::CONTROL_BUTTON_A ? 0 : event.control == OC::CONTROL_BUTTON_B ? 1
+                  : event.control == OC::CONTROL_BUTTON_X ? 2 : 3;
+      if (page_ == PAGE_DECK) OnTrackButton(t, event);
+      else OnMenuButton(t, event);
+      break;
+    }
 
     case OC::CONTROL_BUTTON_Z:
       if (event.type == UI::EVENT_BUTTON_DOWN) {
@@ -1146,6 +1371,8 @@ FLASHMEM void AppTape::HandleButtonEvent(const UI::Event &event) {
         reverse_ = false;
         PushSpeed();
         Toast("SPEED 1x");
+      } else if (event.type == UI::EVENT_BUTTON_PRESS && !l_combo_ && page_ != PAGE_DECK) {
+        CloseMenu();  // left push in the menu: back to the deck
       } else if (event.type == UI::EVENT_BUTTON_PRESS && !l_combo_) {
         reverse_ = !reverse_;  // the motor glides through zero
         PushSpeed();
@@ -1161,15 +1388,15 @@ FLASHMEM void AppTape::HandleButtonEvent(const UI::Event &event) {
 
     case OC::CONTROL_BUTTON_R:
       if (event.type == UI::EVENT_BUTTON_PRESS) {
-        page_ = static_cast<Page>((page_ + 1) % PAGE_COUNT);
-      } else if (event.type == UI::EVENT_BUTTON_LONG_PRESS) {
-        // hold: straight back to the deck, or from the deck back to where you were
-        if (page_ != PAGE_DECK) {
-          last_page_ = page_;
-          page_ = PAGE_DECK;
+        if (page_ == PAGE_DECK) {
+          page_ = last_menu_;  // open the menu where you left it
         } else {
-          page_ = last_page_;
+          // on a CV box with a source: open / close its amount editor
+          const int box = CursorBox();
+          amt_edit_ = box >= 0 && cv_[box].src && !amt_edit_;
         }
+      } else if (event.type == UI::EVENT_BUTTON_LONG_PRESS && page_ != PAGE_DECK) {
+        CloseMenu();  // hold: back to the deck
       }
       break;
 
@@ -1180,35 +1407,32 @@ FLASHMEM void AppTape::HandleButtonEvent(const UI::Event &event) {
 FLASHMEM void AppTape::HandleEncoderEvent(const UI::Event &event) {
   if (page_ == PAGE_TRACK) {
     if (event.control == OC::CONTROL_ENCODER_L) {
-      track_cursor_ = constrain(track_cursor_ + event.value, 0, TrackItems() - 1);
-      if (track_cursor_ < track_scroll_) track_scroll_ = track_cursor_;
-      if (track_cursor_ >= track_scroll_ + 5) track_scroll_ = track_cursor_ - 4;
+      amt_edit_ = false;
+      MoveCursor(true, event.value);
     } else {
       EditTrack(event.value);
-      if (track_cursor_ >= TrackItems()) track_cursor_ = TrackItems() - 1;
-      if (track_scroll_ > 0 && track_scroll_ + 5 > TrackItems()) track_scroll_ = max(0, TrackItems() - 5);
+      MoveCursor(true, 0);  // the rows may have changed (modifier)
+      if (CursorBox() < 0 || !cv_[CursorBox()].src) amt_edit_ = false;
     }
     return;
   }
   if (page_ == PAGE_CV) {
-    if (event.control == OC::CONTROL_ENCODER_L) {
-      cv_cursor_ = constrain(cv_cursor_ + event.value, 0, kCvIns - 1);
-      if (cv_cursor_ < cv_scroll_) cv_scroll_ = cv_cursor_;
-      if (cv_cursor_ >= cv_scroll_ + 5) cv_scroll_ = cv_cursor_ - 4;
-    } else {
-      cv_map_[cv_cursor_] = constrain(cv_map_[cv_cursor_] + event.value, 0, (int)CVD_COUNT - 1);
-      MarkDirty();
-    }
+    cv_scroll_ = constrain(cv_scroll_ + event.value, 0, kCvIns - 5);
     return;
   }
   if (page_ == PAGE_FX) {
     if (event.control == OC::CONTROL_ENCODER_L) {
-      fx_cursor_ = constrain(fx_cursor_ + event.value, 0, (int)tape::FX_COUNT - 1);
-      if (fx_cursor_ < fx_scroll_) fx_scroll_ = fx_cursor_;
-      if (fx_cursor_ >= fx_scroll_ + 5) fx_scroll_ = fx_cursor_ - 4;
+      amt_edit_ = false;
+      MoveCursor(false, event.value);
+    } else if (fx_col_ > 0) {
+      EditCvBox(FxRowDest(fx_row_), event.value);
+      if (!cv_[FxRowDest(fx_row_)].src) amt_edit_ = false;
+    } else if (fx_row_ == 0) {
+      TurnSpeed(event.value);
     } else {
-      fx_[fx_cursor_] = constrain(fx_[fx_cursor_] + event.value * 5, 0, 100);
-      Post(tape::CMD_FX, fx_cursor_, fx_[fx_cursor_] * 10);
+      const int f = fx_row_ - 1;
+      fx_[f] = constrain(fx_[f] + event.value * 5, 0, 100);
+      Post(tape::CMD_FX, f, fx_[f] * 10);
       MarkDirty();
     }
     return;

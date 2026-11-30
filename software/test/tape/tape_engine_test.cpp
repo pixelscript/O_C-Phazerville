@@ -775,18 +775,47 @@ static void TestTriggersAreImmediateUnderClock() {
 // ---------- crusher, stutter position, track speed ----------
 
 static void TestBitsAndRateCrush() {
+  Rig plain, crushed;
+  crushed.e.Apply({CMD_FX, FX_BITS, 1000});  // 15 bits gone
+  for (Rig *r : {&plain, &crushed}) {
+    r->Do(CMD_ACTION, 0); r->Run(4000, Rig::kSine); r->Do(CMD_ACTION, 0);
+    r->Run(20000);
+  }
+  double p2 = 0, c2 = 0, mean = 0;
+  int differ = 0;
+  for (int j = 10000; j < 20000; ++j) {
+    p2 += (double)plain.outL[j] * plain.outL[j];
+    c2 += (double)crushed.outL[j] * crushed.outL[j];
+    mean += crushed.outL[j];
+    differ += std::abs(plain.outL[j] - crushed.outL[j]) > 1000;
+  }
+  CHECK(differ > 2000);                // it's crushed
+  CHECK(c2 <= p2 * 1.2);               // but no louder (level matched)
+  CHECK(c2 >= p2 * 0.2);               // and not silent
+  CHECK(std::fabs(mean / 10000) < 300);  // and no DC offset
+
   Rig r;
   r.Do(CMD_ACTION, 0); r.Run(4000, Rig::kSine); r.Do(CMD_ACTION, 0);
-  r.e.Apply({CMD_FX, FX_BITS, 1000});  // 15 bits gone: 1-bit
-  r.Run(1000);
-  for (int j = 200; j < 1000; ++j) CHECK(r.outL[j] == 0 || r.outL[j] == -32768);
-  r.e.Apply({CMD_FX, FX_BITS, 0});
   r.e.Apply({CMD_FX, FX_RATE, 1000});  // hold each sample 16x
   r.Run(1000);
   int changes = 0;
   for (int j = 1; j < 1000; ++j) changes += r.outL[j] != r.outL[j - 1];
   CHECK(changes <= 1000 / 16 + 2);
   CHECK(changes >= 1000 / 16 - 2);
+}
+
+static void TestWowAtFullIsSeasick() {
+  // at 100% the playback head swings by hundreds of frames (~5% pitch)
+  Rig r(100000);
+  r.e.Apply({CMD_FX, FX_WOW, 1000});
+  r.Do(CMD_ACTION, 0); r.Run(90000, Rig::kSine); r.Do(CMD_ACTION, 0);
+  long long most = 0;
+  for (int i = 0; i < 48000; i += 64) {
+    r.Run(64);
+    const long long d = (long long)(r.e.track(0).prev_rp >> 32) - (long long)r.e.track(0).pos;
+    most = std::max(most, std::llabs(d));
+  }
+  CHECK(most > 500);
 }
 
 static void TestStutterPositionPicksTheWindow() {
@@ -855,6 +884,72 @@ static void TestRecordingFollowsTrackSpeed() {
   CHECK(r.e.track(2).length >= 1999 && r.e.track(2).length <= 2001);
 }
 
+// ---------- reset ----------
+
+static void TestResetToTop() {
+  Rig r;
+  r.Do(CMD_ACTION, 0); r.Run(1000, 0); r.Do(CMD_ACTION, 0);
+  r.Run(300);
+  r.Do(CMD_ACTION, 1); r.Run(1500, 1); r.Do(CMD_ACTION, 1);
+  r.Run(777);
+  CHECK(r.e.track(0).pos != 0 && r.e.track(1).pos != 0);
+  r.Do(CMD_RESET_LOOPS, 0);
+  CHECK_EQ(r.e.track(0).pos, 0);
+  CHECK_EQ(r.e.track(1).pos, 0);
+  r.Run(1);
+  CHECK(r.e.track(0).xf_n > 0);        // crossfaded, not cut
+}
+
+static void TestResetAsPlayed() {
+  Rig r;
+  r.Do(CMD_RESET_MODE, 0, RESET_AS_PLAYED);
+  r.Do(CMD_ACTION, 0); r.Run(1000, 0); r.Do(CMD_ACTION, 0);   // A started at 0
+  r.Run(300);
+  r.Do(CMD_ACTION, 1); r.Run(700, 1); r.Do(CMD_ACTION, 1);    // B started 1300 later
+  r.Run(4321);
+  r.Do(CMD_RESET_LOOPS, 0);
+  CHECK_EQ(r.e.track(0).pos, 0);
+  CHECK_EQ(r.e.track(1).pos, 100);     // -1300 mod 700: where B is when A is at the top
+}
+
+static void TestRestartEveryBarWithClock() {
+  Rig r(200000);
+  r.Do(CMD_RESTART_BARS, 0, 1);
+  r.StartClock(120.0, 0);              // bar = 88200 frames at 44.1k
+  r.Run(1000);
+  r.Do(CMD_ACTION, 0); r.Run(1234, 0); r.Do(CMD_ACTION, 0);   // free loop, own length
+  r.Do(CMD_SPEED, 0, 730);             // drift it off
+  r.Run(88200 - r.clock + 50);         // 50 frames past the bar line
+  CHECK(r.e.track(0).pos <= 50);       // restarted on the bar (then ran 50 frames at 0.73x)
+  CHECK(r.e.track(0).pos >= 30);
+}
+
+static void TestMidiStartRestartsFreeLoops() {
+  Rig r(200000);
+  r.Do(CMD_ACTION, 0); r.Run(5000, 0); r.Do(CMD_ACTION, 0);   // free loop
+  r.Do(CMD_TRACK_SPEED, 0, 1300);
+  r.Run(3333);
+  r.StartClock(120.0, 0);              // MIDI Start, then clock
+  r.Run(256);
+  CHECK(r.e.track(0).pos < 400);
+}
+
+static void TestResetKeepsSyncedLoopWhereItWasPut() {
+  Rig r(200000);
+  r.Do(CMD_QUANTIZE, 0, Q_BEAT);
+  r.Do(CMD_RESET_MODE, 0, RESET_AS_PLAYED);
+  r.StartClock(120.0, 0);
+  r.Run(44100);
+  r.Do(CMD_ACTION, 0); r.Run(30000, 2); r.Do(CMD_ACTION, 0); r.Run(20000);
+  r.Do(CMD_ACTION, 1); r.Run(30000, 3); r.Do(CMD_ACTION, 1); r.Run(20000);
+  CHECK(r.e.track(0).synced && r.e.track(1).synced);
+  r.Run(12345);
+  r.Do(CMD_RESET_LOOPS, 0);
+  const uint32_t p0 = r.e.track(0).pos;
+  r.Run(22050);                        // many clock ticks: drift correction mustn't undo it
+  CHECK(std::llabs((long long)r.e.track(0).pos - (long long)((p0 + 22050) % r.e.track(0).length)) <= 64);
+}
+
 int main() {
   TestFirstLoopSetsMaster();
   TestRoundDownKeepsPhase();
@@ -899,10 +994,16 @@ int main() {
   TestEachTrackKeepsItsOwnLength();
   TestTriggersAreImmediateUnderClock();
   TestBitsAndRateCrush();
+  TestWowAtFullIsSeasick();
   TestStutterPositionPicksTheWindow();
   TestCvScrubsTheStutterWindow();
   TestTrackSpeedRidesOnGlobal();
   TestRecordingFollowsTrackSpeed();
+  TestResetToTop();
+  TestResetAsPlayed();
+  TestRestartEveryBarWithClock();
+  TestMidiStartRestartsFreeLoops();
+  TestResetKeepsSyncedLoopWhereItWasPut();
   if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
   std::printf("tape engine: all tests passed\n");
   return 0;

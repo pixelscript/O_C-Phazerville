@@ -22,7 +22,8 @@ Phazerville, in the slot the boot menu calls **X: Tape Looper**.
   generation loss, and a **bit / sample-rate crusher** (from Phazerville's
   Glitch). Per-track **Scramble** and **Stutter**.
 - Each track has **its own speed** and direction, riding on the global motor.
-- Eight CV ins, **each assignable** to any of 28 destinations; eight CV outs;
+- Phazerville-style **CV boxes**: any value can take any of the 8 CV inputs,
+  with its own amount, so one input can drive many things. Eight CV outs;
   four trigger inputs.
 - Save and load whole tapes as WAV files on the SD card.
 
@@ -50,14 +51,28 @@ settings and tapes live on the SD card under `/TAPE/`.
 | **Left push** | Reverse (the motor runs down through zero and back up). |
 | **Left hold** | Tape stop / start. |
 | **Z** held + **left push** | Speed back to 1×, forwards. |
-| **Right encoder** | Level of the selected track (deck page); edits values on other pages. |
-| **Right push** | Next page: Deck → Track → Tape FX → CV In → Tapes → Settings → System. |
-| **Right hold** | Straight back to the Deck from any page. Hold again on the Deck to return to the page you were on. |
+| **Right encoder** | Level of the selected track. |
+| **Right push** | Open the **menu** (at the page you were last on). |
 | **Z** held + **right push** | Phazerville's app menu (Setup / About: calibration etc.). |
 | **TR1-4** | Each trigger does what Z does, for its own track, **immediately** (Settings › Trig timing). |
 
-On the Track, Tape FX and Settings pages, the **left encoder** moves the
-cursor and the **right encoder** changes the value.
+### The menu
+
+```
+TR A  FX  CV  SD  SET  SYS        pages (the current one inverted)
+```
+
+| Control | In the menu |
+| --- | --- |
+| **A / B** | Previous / next page. |
+| **X / Y** | Previous / next track (shown in the first tab, `TR A`). |
+| **Left encoder** | Move the cursor. |
+| **Right encoder** | Change the value under the cursor. |
+| **Right push** | On a CV box: edit its amount (see CV). |
+| **Left push**, or **right hold** | Back to the deck. |
+| **Z** | Still records / overdubs / undoes on the selected track, so you can keep playing. |
+
+Muting (holding a track button) and Z + track to clear are deck-only.
 
 ### The deck
 
@@ -67,6 +82,9 @@ PLAY 120.0  3.2   [meter]     state, tempo (or loop length), bar.beat, input lev
         ---[head]---          the head lights up while recording
 A> ▓▓░  B. ░░░  X* ░░░  Y- ▓  tracks: state and loop position
 ```
+
+Pages: **TR** track, **FX** tape effects, **CV** inputs overview, **SD** tapes on
+the card, **SET** settings, **SYS** system.
 
 Track states: `.` empty, `R` recording, `r` recording on to the end of the
 loop, `>` playing (`<` in reverse), `O` overdubbing, `-` muted, `*` waiting
@@ -88,8 +106,8 @@ and every loop is **its own length**, exactly as long as you recorded it.
 - Press up to **150 ms after** the downbeat and it still counts as on it.
   Tape keeps a short buffer of the input, so the start of the take isn't lost.
 - Loops are whole beats/bars long and stay locked to the clock.
-- **MIDI Start** sends playing loops back to the top; **Stop** stops the tape
-  (Settings › MIDI start: *follow* or *ignore*).
+- **MIDI Start** sends every playing loop back (see Reset below); **Stop**
+  stops the tape (Settings › MIDI start: *follow* or *ignore*).
 - If the clock stops for 2 seconds, Tape carries on in free timing.
 
 **Without clock** everything happens the moment you press. To have later
@@ -128,7 +146,7 @@ For the selected track (pick it with A/B/X/Y):
   - *Stutter*: repeat one section of the loop. **Window** sets how big:
     ½, ¼, ⅛, 1/16, 1/32 or 1/64 of the loop. **Position** chooses which
     section (e.g. 5 of 16), or *auto* to grab the one playing when you switch
-    Stutter on. Put a CV on *Stutter A-D* to scrub through the sections.
+    Stutter on. Give Position a CV box to scrub through the sections.
 
 Modifiers change only what you *hear*. The tape underneath keeps moving
 normally, so overdubs, sync and quantise aren't affected, and turning a
@@ -138,15 +156,16 @@ modifier off drops you straight back in time. Jumps are crossfaded.
 
 | | |
 | --- | --- |
-| **Wow** | Slow, wandering pitch wobble. |
-| **Flutter** | Fast pitch wobble. |
+| **Speed** | The global tape speed (the same as the deck's left encoder), here so it has a CV box. |
+| **Wow** | Slow, wandering pitch wobble. Gentle at the bottom of its range, seasick at the top (up to ±5%). |
+| **Flutter** | Fast pitch wobble (up to ±1.5%). |
 | **Drive** | Warm saturation on the tape's output. |
-| **Tone** | Darkens the tape, down to a tired-cassette ~1.2 kHz. |
+| **Darkness** | Darkens the tape, down to a tired-cassette ~1.2 kHz. |
 | **Hiss** | Tape hiss, only while there's tape playing. |
 | **Dropouts** | Now and then the tape loses the head for a moment. |
 | **Feedback** | How much of the old layer an overdub keeps (100% = sound-on-sound, lower = layers fade away). |
-| **Gen loss** | Each overdub pass dulls the older layers a little. |
-| **Bits** | Bit crusher: throws away up to 15 of the 16 bits. |
+| **Fade** | Each overdub pass dulls the older layers a little. |
+| **Bits** | Bit crusher, down to 1-bit. The steps are spread across the loop's own level, so it never vanishes, and it's level-matched so it never gets louder than the loop. |
 | **Rate** | Sample-rate reduction: holds each sample for up to 16 samples. Sweeps smoothly. |
 
 Stacked overdubs saturate softly instead of clipping.
@@ -164,26 +183,43 @@ Stacked overdubs saturate softly instead of clipping.
   `/TAPE/T050`. Mono is fine. Anything longer than a track is cut short, and
   a different sample rate just plays at a different speed.
 
-Settings, the CV assignments and the Track/Tape FX values are remembered on the card
+Settings, the CV boxes and the Track/Tape FX values are remembered on the card
 (`/TAPE/SETTINGS.TXT`), saved a few seconds after you change something.
 
 ### CV
 
-On the **CV In** page each of the 8 inputs can be pointed at any of these
-(left encoder picks the input, right encoder the destination; the bar on the
-right shows what's coming in). Several inputs can share a destination: they
-add up.
+Nothing is modulated until you set it up. Every value that can be modulated
+has a **CV box** at the end of its row, as in Phazerville:
 
-| Destination | |
+```
+Wow       [=====     ]  3|      CV3 assigned; the line is what's coming in
+Darkness  [==        ]          no CV (the box only shows when the cursor is on it)
+```
+
+- Turn the left encoder past a value onto its box, and pick the input (1-8,
+  or none) with the right encoder.
+- **Right push** on the box opens its **amount**, shown inverted in the top
+  bar while you edit it (e.g. `CV3  +150%`): **-500% to +500%**, finer near
+  zero. Negative turns the CV upside down. Push again (or move the cursor)
+  to close it.
+- The little line next to the number shows the modulation coming in right
+  now (after the amount): up for positive, down for negative.
+- Each box picks its own input, so one CV can drive any number of values,
+  each by its own amount.
+
+What a CV does at 100%:
+
+| Value | |
 | --- | --- |
-| **Speed** | Global tape speed, **1 V/octave** (+1 V = double speed). |
-| **Wow … Rate** | Adds to that Tape FX control (5 V = full). |
-| **Level A-D** | Track level, ±20% per volt. |
-| **Speed A-D** | That track's speed, 1 V/octave. |
-| **Stutter A-D** | Scrubs the stutter section: 5 V moves through the whole loop. |
-| **Chance A-D** | Scramble chance (5 V = 100%). |
+| **Speed** (FX page) | Global tape speed, **1 V/octave** (+1 V = double speed). |
+| **Wow … Rate** | Adds to the control (5 V = all the way). |
+| **Level** (Track) | ±20% per volt. |
+| **Speed** (Track) | That track's speed, 1 V/octave. |
+| **Position** (Track, Stutter) | Scrubs through the sections: 5 V moves through the whole loop. |
+| **Chance** (Track, Scramble) | 5 V = 100%. |
 
-Defaults: CV 1 Speed, CV 2 Wow, CV 3 Tone, CV 4 Drive, CV 5-8 Level A-D.
+The **CV** page is an overview: each input's voltage, and what it's driving
+(the first value, plus how many more).
 
 | Output | |
 | --- | --- |
@@ -204,6 +240,29 @@ Defaults: CV 1 Speed, CV 2 Wow, CV 3 Tone, CV 4 Drive, CV 5-8 Level A-D.
 | **Outs 5-8** | loop ramp / loop trigger |
 | **Loop length** | own (each loop as long as you recorded it) / fit 1st (rounded to the first loop, without clock) |
 | **Trig timing** | immediate / quantized (TR1-4 wait for the beat or bar like Z) |
+| **Reset in** | off / CV1-8: a rising edge (above 1 V) resets every loop |
+| **Reset to** | top / as played (see Reset) |
+| **Restart** | off / 1 / 2 / 4 / 8 bars: with MIDI clock, reset every loop on that bar line |
+
+### Reset: back in line with your other gear
+
+Speed changes and own-length loops drift away from whatever else is
+playing. A **reset** brings every playing loop back at once, with a short
+crossfade:
+
+- from a **CV input** (Settings › Reset in): patch a sequencer's reset or a
+  bar clock;
+- **every N bars** of MIDI clock (Settings › Restart), so you can bend the
+  speed as much as you like and it snaps back to the top every N bars;
+- on **MIDI Start**.
+
+**Reset to** decides where the loops go:
+
+- **top**: every loop back to its own start;
+- **as played**: the first loop you recorded goes back to its start, and the
+  others to where they were when it was there, keeping the offsets you
+  played them with. (Loops of different lengths drift apart again, as they
+  always do.)
 
 ### System page
 

@@ -20,6 +20,11 @@
 //    sets the master length, later loops are rounded to whole multiples of it
 //    and, with quantise on, actions wait for the master loop to come round.
 // Trigger inputs act immediately unless trigger quantise is on.
+//
+// Reset brings everything back in line after varispeed has pulled loops
+// apart: every playing loop jumps (crossfaded) either to its own start, or to
+// where it would be "as played" relative to the first loop recorded. It fires
+// from a CV input, every N bars of MIDI clock, and on MIDI Start.
 // Either way, pressing slightly *after* a boundary (within the grace window)
 // counts as on it: the audio since the boundary comes from a pre-roll buffer.
 //
@@ -134,9 +139,13 @@ struct Track {
   int32_t play_gain = 0;   // ramped playback gain, Q15
   int32_t rec_gain = 0;    // ramped input gain while writing, Q15
 
-  // clock sync: the loop started on clock tick `start_tick`
+  // clock sync: the loop started on clock tick `start_tick`; sync_offset
+  // shifts where the clock says it should be (set by a reset)
   bool synced = false;
   int32_t start_tick = 0;
+  int64_t sync_offset = 0;
+
+  int64_t rec_start = 0;   // engine frame when recording began (for "as played" resets)
 
   // quantised action waiting for a boundary
   bool armed = false;
@@ -265,7 +274,12 @@ enum CommandType : uint8_t {
   CMD_TRACK_SPEED,  // arg: track speed x 1000, negative = reverse
   CMD_STUTTER_DIV,  // arg: 1..6 = window of 1/2 .. 1/64
   CMD_STUTTER_POS,  // arg: window index, or -1 = auto
+  CMD_RESET_LOOPS,  // jump every playing loop back (see reset mode)
+  CMD_RESET_MODE,   // arg: RESET_TO_TOP / RESET_AS_PLAYED
+  CMD_RESTART_BARS, // arg: 0 = off, else reset every this many bars of MIDI clock
 };
+
+enum ResetMode : uint8_t { RESET_TO_TOP, RESET_AS_PLAYED };
 
 enum UndoKind : uint8_t { UNDO_NONE, UNDO_OVERDUB, UNDO_RECORD, UNDO_CLEAR };
 
@@ -356,6 +370,12 @@ public:
         UpdateTrackSpeed(c.track);
         break;
       }
+      case CMD_RESET_LOOPS: ResetLoops(0); break;
+      case CMD_RESET_MODE: reset_mode_ = c.arg ? RESET_AS_PLAYED : RESET_TO_TOP; break;
+      case CMD_RESTART_BARS:
+        restart_bars_ = c.arg < 0 ? 0 : (c.arg > 64 ? 64 : c.arg);
+        restart_valid_ = false;
+        break;
       case CMD_STUTTER_DIV:
         tr.stutter_shift = (int8_t)(c.arg < 1 ? 1 : (c.arg > kStutterMaxShift ? kStutterMaxShift : c.arg));
         tr.anchor = -1;
@@ -370,7 +390,10 @@ public:
       case CMD_TRANSPORT: running_ = c.arg != 0; break;
       case CMD_MONITOR: monitor_ = c.arg != 0; break;
       case CMD_QUANTIZE: quantize_ = (Quantize)(c.arg >= 0 && c.arg < Q_COUNT ? c.arg : Q_OFF); break;
-      case CMD_BEATS: beats_per_bar_ = c.arg < 1 ? 1 : (c.arg > 16 ? 16 : c.arg); break;
+      case CMD_BEATS:
+        beats_per_bar_ = c.arg < 1 ? 1 : (c.arg > 16 ? 16 : c.arg);
+        restart_valid_ = false;
+        break;
       case CMD_FOLLOW: follow_transport_ = c.arg != 0; break;
       case CMD_UNDO: Undo(); break;
       case CMD_SPEED: {
@@ -396,6 +419,7 @@ public:
         tr.rp_valid = false;
         tr.anchor = -1;
         tr.last_slice = -1;
+        tr.rec_start = now_;  // loaded together: "as played" = all at the top
         if (!master_length_) master_length_ = tr.length;
         break;
       }
@@ -454,11 +478,26 @@ public:
         if (tr.armed && tr.arm_clock) tr.fire_tick -= shift;
       }
     }
+    if (restart) {
+      // every loop back to the top on the downbeat, free ones included
+      for (int k = 0; k < kTracks; ++k) tracks_[k].sync_offset = 0;
+      const int64_t since = now_ - (int64_t)llround(frame);
+      ResetLoops(since > 0 ? (uint32_t)since : 0);
+      restart_valid_ = false;
+    }
     if (!clock_.locked) return;
     for (int k = 0; k < kTracks; ++k) {
       Track &tr = tracks_[k];
       if (tr.armed && tr.arm_clock)
         tr.fire_frame = (int64_t)llround(clock_.FrameOf(tr.fire_tick));
+    }
+    if (restart_bars_) {
+      const int32_t unit = 24 * beats_per_bar_ * restart_bars_;
+      if (!restart_valid_) {
+        restart_tick_ = ((int32_t)floor(clock_.TickPos(now_) / unit) + 1) * unit;
+        restart_valid_ = true;
+      }
+      restart_frame_ = (int64_t)llround(clock_.FrameOf(restart_tick_));
     }
     CorrectDrift();
   }
@@ -474,6 +513,7 @@ public:
     // clock gone quiet for 2 s: fall back to free timing
     if (clock_.seen && (double)now_ - clock_.last_obs > 2.0 * sample_rate_) {
       clock_.Reset();
+      restart_valid_ = false;
       for (int k = 0; k < kTracks; ++k) {
         tracks_[k].synced = false;
         if (tracks_[k].armed && tracks_[k].arm_clock) tracks_[k].armed = false;
@@ -494,6 +534,13 @@ public:
         preroll_[2 * preroll_w_] = (int16_t)il;
         preroll_[2 * preroll_w_ + 1] = (int16_t)ir;
         if (++preroll_w_ >= preroll_len_) preroll_w_ = 0;
+      }
+
+      // restart every N bars
+      if (restart_bars_ && restart_valid_ && clock_.locked && now_ >= restart_frame_) {
+        ResetLoops((uint32_t)(now_ - restart_frame_));
+        restart_tick_ += 24 * beats_per_bar_ * restart_bars_;
+        restart_frame_ = (int64_t)llround(clock_.FrameOf(restart_tick_));
       }
 
       // quantised actions due on this frame
@@ -572,6 +619,7 @@ public:
   const Track &track(int i) const { return tracks_[i]; }
   bool locked() const { return locked_; }
   bool fit_length() const { return fit_length_; }
+  ResetMode reset_mode() const { return reset_mode_; }
   uint32_t master_length() const { return master_length_; }
   int64_t now() const { return now_; }
   bool running() const { return running_; }
@@ -648,6 +696,35 @@ private:
   }
   bool locked_ = false;                                      // loading from SD
   bool fit_length_ = false;      // round free loops to multiples of the first
+  ResetMode reset_mode_ = RESET_TO_TOP;
+  int32_t restart_bars_ = 0;     // reset every N bars of clock (0 = off)
+  bool restart_valid_ = false;
+  int32_t restart_tick_ = 0;
+  int64_t restart_frame_ = 0;
+
+  // Jump every playing loop back, as if the reset happened `elapsed` frames
+  // ago: to its own start, or "as played" relative to the first loop recorded
+  void ResetLoops(uint32_t elapsed) {
+    int64_t ref_start = INT64_MAX;
+    for (int k = 0; k < kTracks; ++k) {
+      const Track &tr = tracks_[k];
+      if (tr.has_audio() && !tr.hidden && tr.rec_start < ref_start) ref_start = tr.rec_start;
+    }
+    for (int k = 0; k < kTracks; ++k) {
+      Track &tr = tracks_[k];
+      if (!tr.has_audio() || !tr.length) continue;
+      int64_t base = 0;
+      if (reset_mode_ == RESET_AS_PLAYED && ref_start != INT64_MAX) base = ref_start - tr.rec_start;
+      int64_t p = (base + (int64_t)elapsed) % (int64_t)tr.length;
+      if (p < 0) p += tr.length;
+      JumpTo(tr, (uint32_t)p);
+      if (tr.synced && clock_.locked) {
+        // tell the clock follower this is where the loop now belongs
+        const int64_t raw = (int64_t)llround((clock_.TickPos(now_) - tr.start_tick) * clock_.period);
+        tr.sync_offset = raw - p;
+      }
+    }
+  }
   bool trig_quantize_ = false;   // trigger inputs wait for the grid
   int32_t level_mod_[kTracks] = {};                          // from CV, Q15
   bool fx_active_ = false;       // any output colouring on
@@ -657,6 +734,17 @@ private:
   float wow_phase_ = 0, flutter_phase_ = 0, wow_rate_ = 0.5f, wow_drift_ = 0;
   float tone_a_ = 1.0f, tone_l1_ = 0, tone_l2_ = 0, tone_r1_ = 0, tone_r2_ = 0;
   float drive_ = 0;
+  float wow_amp_ = 0, flutter_amp_ = 0;  // head offset in frames at full swing
+  float crush_in_env_ = 0, crush_out_env_ = 0, crush_gain_ = 1.0f;  // Bits level match
+  float crush_peak_ = 0;
+
+  static int32_t Crush(int32_t x, float step) {
+    const int32_t a = x < 0 ? -x : x;
+    if (a < 8) return 0;  // silence stays silent
+    const float q = (floorf(a / step) + 0.5f) * step;
+    const int32_t y = q > 32767.0f ? 32767 : (int32_t)q;
+    return x < 0 ? -y : y;
+  }
   int crush_bits_ = 0;              // Bits: low bits discarded (0..15)
   float deci_step_ = 1.0f;          // Rate: 1 / hold length
   float deci_phase_ = 1.0f;
@@ -694,6 +782,9 @@ private:
         break;
       }
       case FX_DRIVE: drive_ = x; break;
+      // pitch deviation D at rate f needs a head offset of D * fs / (2 pi f)
+      case FX_WOW: wow_amp_ = 0.05f * x * x * sample_rate_ / (6.2831853f * 0.55f); break;
+      case FX_FLUTTER: flutter_amp_ = 0.015f * x * x * sample_rate_ / (6.2831853f * 7.3f); break;
       case FX_BITS: crush_bits_ = (int)lroundf(x * 15.0f); break;    // bits thrown away
       case FX_RATE: deci_step_ = 1.0f / (1.0f + 15.0f * x); break;   // hold 1..16 samples
       case FX_HISS: hiss_amp_ = x * x * 600.0f; break;  // up to about -35 dBFS
@@ -710,9 +801,10 @@ private:
   }
 
   // Wow (slow, wandering) and flutter (fast) as a playback-head offset.
-  // Peak pitch deviation at full: wow ~1%, flutter ~0.25%.
+  // Peak pitch deviation follows the control squared: subtle and tape-like
+  // at the bottom, seasick at the top (wow up to 5%, flutter up to 1.5%).
   void UpdateWow() {
-    if (!fx_[FX_WOW] && !fx_[FX_FLUTTER]) {
+    if (wow_amp_ == 0.0f && flutter_amp_ == 0.0f) {
       wow_q32_ = 0;
       return;
     }
@@ -725,8 +817,7 @@ private:
     if (wow_phase_ > kTwoPi) wow_phase_ -= kTwoPi;
     flutter_phase_ += kTwoPi * 7.3f / sample_rate_;
     if (flutter_phase_ > kTwoPi) flutter_phase_ -= kTwoPi;
-    const float frames = fx_[FX_WOW] * 0.13f * sinf(wow_phase_)
-                       + fx_[FX_FLUTTER] * 0.0035f * sinf(flutter_phase_);
+    const float frames = wow_amp_ * sinf(wow_phase_) + flutter_amp_ * sinf(flutter_phase_);
     wow_q32_ = (int64_t)(frames * 4294967296.0f);
   }
 
@@ -772,14 +863,38 @@ private:
         a = a > 32767 ? 32767 : (a < -32768 ? -32768 : a);
         b = b > 32767 ? 32767 : (b < -32768 ? -32768 : b);
         if (crush_bits_) {
-          a = (a >> crush_bits_) * (1 << crush_bits_);
-          b = (b >> crush_bits_) * (1 << crush_bits_);
+          // 2^(16 - bits) levels spread across the loop's current peak, so
+          // even 1-bit stays a square wave at the loop's own level instead of
+          // vanishing; mid-rise, symmetric about zero, so no DC offset
+          const float levels = (float)(1 << (16 - crush_bits_));
+          const float step = 2.0f * (crush_peak_ > 64.0f ? crush_peak_ : 64.0f) / levels;
+          a = Crush(a, step);
+          b = Crush(b, step);
         }
         deci_l_ = a;
         deci_r_ = b;
       }
-      fl = (float)deci_l_;
-      fr = (float)deci_r_;
+      if (crush_bits_) {
+        {  // peak follower: instant attack, ~200 ms release
+          const float pk = fabsf(fl) > fabsf(fr) ? fabsf(fl) : fabsf(fr);
+          crush_peak_ = pk > crush_peak_ ? pk : crush_peak_ * 0.99990f;
+        }
+        // keep it level-matched: coarse steps turn waves into loud squares,
+        // so follow the level going in and coming out and never be louder
+        constexpr float kA = 0.0005f;  // ~40 ms
+        const float in = fabsf(fl) + fabsf(fr);
+        const float out = (float)((deci_l_ < 0 ? -deci_l_ : deci_l_) + (deci_r_ < 0 ? -deci_r_ : deci_r_));
+        crush_in_env_ += (in - crush_in_env_) * kA;
+        crush_out_env_ += (out - crush_out_env_) * kA;
+        float g = crush_out_env_ > 1.0f ? crush_in_env_ / crush_out_env_ : 1.0f;
+        g = g > 1.0f ? 1.0f : (g < 0.05f ? 0.05f : g);
+        crush_gain_ += (g - crush_gain_) * 0.002f;
+        fl = deci_l_ * crush_gain_;
+        fr = deci_r_ * crush_gain_;
+      } else {
+        fl = (float)deci_l_;
+        fr = (float)deci_r_;
+      }
     }
     if (hiss_amp_ > 0.0f && any_tape) {
       const float n = (RandUnit() - 0.5f) * 2.0f;
@@ -1278,6 +1393,8 @@ private:
         tr.length = 0;
         tr.synced = boundary_tick >= 0;
         tr.start_tick = boundary_tick;
+        tr.sync_offset = 0;
+        tr.rec_start = now_ - late;
         tr.pos = 0;
         tr.frac = 0;
         tr.xf_n = 0;
@@ -1400,7 +1517,7 @@ private:
     for (int k = 0; k < kTracks; ++k) {
       Track &tr = tracks_[k];
       if (!tr.synced || !tr.has_audio() || !tr.length || tr.speed_eff != 1.0f) continue;
-      const double frames = (p - tr.start_tick) * clock_.period;
+      const double frames = (p - tr.start_tick) * clock_.period - (double)tr.sync_offset;
       int64_t expected = (int64_t)llround(frames) % (int64_t)tr.length;
       if (expected < 0) expected += tr.length;
       int64_t err = (int64_t)tr.pos - expected;
