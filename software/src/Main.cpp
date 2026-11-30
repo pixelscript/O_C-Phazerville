@@ -200,7 +200,7 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
       graphics.invertRect(1, 25, 127, 9);
     }
     graphics.setPrintPos(1, 35);
-    graphics.print("X: MTP + O_C Stock");
+    graphics.print("X: Tape Looper");
     if (any_held && 2 == OC::calibration_data.bootchoice()) {
       graphics.invertRect(1, 35, 127, 9);
     }
@@ -453,7 +453,7 @@ FLASHMEM void setup() {
 
   // use default global config file in LFS
   bool firstrun = !PhzConfig::load_config();
-#ifdef __IMXRT1062__
+#if defined(__IMXRT1062__) && !defined(TAPE_FIRMWARE)
   if (firstrun) {
     // GLOBALS.CFG missing/corrupt: try the boot-time backup before the
     // ConfirmReset flow gets a chance to threaten a factory wipe.

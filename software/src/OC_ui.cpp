@@ -192,17 +192,23 @@ UiMode Ui::DispatchEvents(const RuntimeSlot &appslot) {
         break;
       }
       // Hold Z or A and push left encoder for IO settings menu
+      // (the tape looper uses Z + left push to reset the tape speed)
+#ifndef TAPE_FIRMWARE
       if (CONTROL_BUTTON_L == event.control && (z_hold || a_hold)) {
         app->EditIOSettings();
         SetButtonIgnoreMask();
         continue;
       }
+#endif
       // Hold Z and push A for screensaver (not available on O_C without VOR button)
+      // (the tape looper uses Z + track button to clear a track)
+#ifndef TAPE_FIRMWARE
       if (CONTROL_BUTTON_A == event.control && z_hold) {
         screensaver_ = true;
         SetButtonIgnoreMask();
         break;
       }
+#endif
     }
 
     if (UI_MODE_SCREENSAVER == app->DispatchEvent(event)) {

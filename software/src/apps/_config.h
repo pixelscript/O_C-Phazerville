@@ -1,6 +1,23 @@
 // workaround
 namespace menu = OC::menu;
 
+#ifdef TAPE_FIRMWARE
+// Tape image (multiboot slot 2): Setup/About plus the tape looper only.
+#include "SETTINGS.h"
+#include "Tape.h"
+
+namespace OC {
+static AppContainer<void
+  , AppSettings
+  , AppTape
+> app_container;
+
+static constexpr int DEFAULT_APP_INDEX = 1;
+static constexpr uint16_t DEFAULT_APP_ID = decltype(app_container)::GetAppIDAtIndex<DEFAULT_APP_INDEX>();
+}
+
+#else // !TAPE_FIRMWARE
+
 #ifndef NO_HEMISPHERE
 
 #ifdef ARDUINO_TEENSY41
@@ -145,3 +162,5 @@ static constexpr int DEFAULT_APP_INDEX = 1;
 static constexpr uint16_t DEFAULT_APP_ID = decltype(app_container)::GetAppIDAtIndex<DEFAULT_APP_INDEX>();
 
 }
+
+#endif // TAPE_FIRMWARE

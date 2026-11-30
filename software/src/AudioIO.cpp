@@ -78,6 +78,13 @@ namespace OC {
       return output_route;
     }
 
+#ifdef TAPE_FIRMWARE
+    AudioStream& DirectOutput() {
+      if (output_stream == nullptr) output_stream = new AudioOutputI2S2();
+      return *output_stream;
+    }
+#endif
+
     void Init() {
       AudioMemory(AUDIO_MEMORY);
     }

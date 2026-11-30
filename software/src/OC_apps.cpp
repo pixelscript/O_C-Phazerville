@@ -266,6 +266,12 @@ static_assert(totalsize < OC::AppData::kAppDataSize, "EEPROM Allocation Exceeded
 */
 
 FLASHMEM void SaveAppData() {
+#ifdef TAPE_FIRMWARE
+  // The tape image shares EEPROM and LittleFS with Phazerville but only has a
+  // couple of apps; saving here would overwrite Phazerville's app data and
+  // GLOBALS.CFG. Tape settings live on the SD card instead.
+  return;
+#endif
   SaveGlobalSettings(); // yeah, why not
   APPS_SERIAL_PRINTLN("Save app data... (%u bytes available)", OC::AppData::kAppDataSize);
 
@@ -414,7 +420,14 @@ void AppSwitcher::Init(bool reset_settings) {
     //OC::DAC::restore_scaling(global_settings.DAC_scaling);
   }
 
+#ifdef TAPE_FIRMWARE
+  // Never offer a factory reset from the tape image: it would wipe
+  // Phazerville's settings and presets. Missing settings just mean defaults.
+  reset_settings = false;
+  if (false) {
+#else
   if (reset_settings || !global_settings.valid) {
+#endif
     if (ui.ConfirmReset()) {
       APPS_SERIAL_PRINTLN("Erase EEPROM ...");
       EEPtr d = EEPROM_GLOBALSETTINGS_START;
