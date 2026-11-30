@@ -11,14 +11,19 @@ Tape is its own firmware. It lives in the multiboot image next to
 Phazerville, in the slot the boot menu calls **X: Tape Looper**.
 
 - Four stereo tracks, about **35 seconds each** with 32 MB of PSRAM.
-- Follows **MIDI clock**: actions land on the beat or bar, and loops are whole
-  bars long. Without clock, the first loop you record sets the length.
+- **Immediate**: triggers start and stop recording the instant they fire, and
+  every track is exactly as long as you recorded it.
+- Follows **MIDI clock** when you want it: Z can land on the beat or bar, with
+  loops a whole number of bars long.
 - **Varispeed** with a motor that has some weight to it, reverse and tape stops.
   Recording follows the speed, as on real tape.
 - **Undo / redo** of the last overdub, new loop or clear.
-- Tape character: wow, flutter, drive, tone, hiss, dropouts, overdub feedback
-  and generation loss. Per-track **Scramble** and **Stutter**.
-- Eight CV ins and eight CV outs, four trigger inputs.
+- Tape character: wow, flutter, drive, tone, hiss, dropouts, overdub feedback,
+  generation loss, and a **bit / sample-rate crusher** (from Phazerville's
+  Glitch). Per-track **Scramble** and **Stutter**.
+- Each track has **its own speed** and direction, riding on the global motor.
+- Eight CV ins, **each assignable** to any of 28 destinations; eight CV outs;
+  four trigger inputs.
 - Save and load whole tapes as WAV files on the SD card.
 
 ### Getting in and out
@@ -46,9 +51,10 @@ settings and tapes live on the SD card under `/TAPE/`.
 | **Left hold** | Tape stop / start. |
 | **Z** held + **left push** | Speed back to 1×, forwards. |
 | **Right encoder** | Level of the selected track (deck page); edits values on other pages. |
-| **Right push** | Next page: Deck → Track → Tape FX → Tapes → Settings → System. |
+| **Right push** | Next page: Deck → Track → Tape FX → CV In → Tapes → Settings → System. |
+| **Right hold** | Straight back to the Deck from any page. Hold again on the Deck to return to the page you were on. |
 | **Z** held + **right push** | Phazerville's app menu (Setup / About: calibration etc.). |
-| **TR1-4** | Each trigger does what Z does, for its own track. |
+| **TR1-4** | Each trigger does what Z does, for its own track, **immediately** (Settings › Trig timing). |
 
 On the Track, Tape FX and Settings pages, the **left encoder** moves the
 cursor and the **right encoder** changes the value.
@@ -63,17 +69,22 @@ A> ▓▓░  B. ░░░  X* ░░░  Y- ▓  tracks: state and loop positio
 ```
 
 Track states: `.` empty, `R` recording, `r` recording on to the end of the
-loop, `>` playing, `O` overdubbing, `-` muted, `*` waiting for the beat/bar.
+loop, `>` playing (`<` in reverse), `O` overdubbing, `-` muted, `*` waiting
+for the beat/bar.
 
 The reels turn with the motor. The tape winds from left to right as the loop
 goes round, and a nearly empty reel spins faster than a full one.
 
 ### Timing
 
+By default Tape is immediate: the **triggers** act the instant they fire,
+and every loop is **its own length**, exactly as long as you recorded it.
+
 **With MIDI clock** (DIN, USB, or a USB host device: choose in Settings):
 
-- Z and the triggers act on the next **beat, bar, 2 bars or 4 bars**
-  (Settings › Quantize). A blinking `*` means a track is waiting.
+- **Z** acts on the next **beat, bar, 2 bars or 4 bars** (Settings ›
+  Quantize; *off* makes it immediate too). A blinking `*` means a track is
+  waiting. Set **Trig timing** to *quantized* to make the triggers wait as well.
 - Press up to **150 ms after** the downbeat and it still counts as on it.
   Tape keeps a short buffer of the input, so the start of the take isn't lost.
 - Loops are whole beats/bars long and stay locked to the clock.
@@ -81,15 +92,18 @@ goes round, and a nearly empty reel spins faster than a full one.
   (Settings › MIDI start: *follow* or *ignore*).
 - If the clock stops for 2 seconds, Tape carries on in free timing.
 
-**Without clock** the first loop sets the length. With Quantize on, later
-actions wait for that loop to come round, and loops are rounded to whole
-multiples of it: stop a little late and it's trimmed; stop early and
-recording carries on to the end of the loop. With Quantize *off*, everything
-happens the moment you press.
+**Without clock** everything happens the moment you press. To have later
+loops fit the first one, set **Loop length** to *fit 1st*: loops are then
+rounded to whole multiples of the first loop (stop a little late and it's
+trimmed; stop early and recording carries on to the end of the loop), and
+with Quantize on, Z waits for the first loop to come round.
 
 ### Speed
 
-All four tracks run off one motor, like a multitrack tape machine.
+All four tracks run off one motor, like a multitrack tape machine. Each
+track also has its own **Speed** and **Reverse** (Track page) which multiply
+with the motor: set B to ½ and it plays at half the speed of the others, and
+the left encoder still bends all of them together.
 
 - **Speed knob** (Settings): *smooth* (0.01 steps), *semitone*, or *ratios*
   (¼, ½, ⅔, ¾, 1, 4/3, 3/2, 2).
@@ -102,13 +116,19 @@ All four tracks run off one motor, like a multitrack tape machine.
 
 ### Track page
 
-For the selected track:
+For the selected track (pick it with A/B/X/Y):
 
 - **Level**
+- **Speed**: this track's own speed (in the Speed knob's steps), times the
+  global motor. Recording on this track follows it too.
+- **Reverse**
 - **Modifier**
   - *Scramble*: at each eighth of the loop, a chance (**Chance**) of playing a
     different eighth instead.
-  - *Stutter*: repeat a **Window** of ½, ¼, ⅛ or 1/16 of the loop.
+  - *Stutter*: repeat one section of the loop. **Window** sets how big:
+    ½, ¼, ⅛, 1/16, 1/32 or 1/64 of the loop. **Position** chooses which
+    section (e.g. 5 of 16), or *auto* to grab the one playing when you switch
+    Stutter on. Put a CV on *Stutter A-D* to scrub through the sections.
 
 Modifiers change only what you *hear*. The tape underneath keeps moving
 normally, so overdubs, sync and quantise aren't affected, and turning a
@@ -126,6 +146,8 @@ modifier off drops you straight back in time. Jumps are crossfaded.
 | **Dropouts** | Now and then the tape loses the head for a moment. |
 | **Feedback** | How much of the old layer an overdub keeps (100% = sound-on-sound, lower = layers fade away). |
 | **Gen loss** | Each overdub pass dulls the older layers a little. |
+| **Bits** | Bit crusher: throws away up to 15 of the 16 bits. |
+| **Rate** | Sample-rate reduction: holds each sample for up to 16 samples. Sweeps smoothly. |
 
 Stacked overdubs saturate softly instead of clipping.
 
@@ -142,18 +164,26 @@ Stacked overdubs saturate softly instead of clipping.
   `/TAPE/T050`. Mono is fine. Anything longer than a track is cut short, and
   a different sample rate just plays at a different speed.
 
-Settings and the Track/Tape FX values are remembered on the card
+Settings, the CV assignments and the Track/Tape FX values are remembered on the card
 (`/TAPE/SETTINGS.TXT`), saved a few seconds after you change something.
 
 ### CV
 
-| Input | |
+On the **CV In** page each of the 8 inputs can be pointed at any of these
+(left encoder picks the input, right encoder the destination; the bar on the
+right shows what's coming in). Several inputs can share a destination: they
+add up.
+
+| Destination | |
 | --- | --- |
-| **CV 1** | Tape speed, **1 V/octave** (+1 V = double speed). |
-| **CV 2** | + Wow (5 V = full). |
-| **CV 3** | + Tone. |
-| **CV 4** | + Drive. |
-| **CV 5-8** | Track A-D level, ±20% per volt. |
+| **Speed** | Global tape speed, **1 V/octave** (+1 V = double speed). |
+| **Wow … Rate** | Adds to that Tape FX control (5 V = full). |
+| **Level A-D** | Track level, ±20% per volt. |
+| **Speed A-D** | That track's speed, 1 V/octave. |
+| **Stutter A-D** | Scrubs the stutter section: 5 V moves through the whole loop. |
+| **Chance A-D** | Scramble chance (5 V = 100%). |
+
+Defaults: CV 1 Speed, CV 2 Wow, CV 3 Tone, CV 4 Drive, CV 5-8 Level A-D.
 
 | Output | |
 | --- | --- |
@@ -172,6 +202,8 @@ Settings and the Track/Tape FX values are remembered on the card
 | **Speed knob** | smooth / semitone / ratios |
 | **Motor** | instant / fast / medium / slow |
 | **Outs 5-8** | loop ramp / loop trigger |
+| **Loop length** | own (each loop as long as you recorded it) / fit 1st (rounded to the first loop, without clock) |
+| **Trig timing** | immediate / quantized (TR1-4 wait for the beat or bar like Z) |
 
 ### System page
 

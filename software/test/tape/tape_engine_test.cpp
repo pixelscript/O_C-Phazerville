@@ -110,6 +110,7 @@ static void TestFirstLoopSetsMaster() {
 
 static void TestRoundDownKeepsPhase() {
   Rig r;
+  r.Do(CMD_FIT_LENGTH, 0, 1);         // rounding to the first loop
   r.Do(CMD_ACTION, 0); r.Run(1000, 0); r.Do(CMD_ACTION, 0);  // master = 1000
   r.Run(250);
   const uint32_t start = r.clock;
@@ -137,6 +138,7 @@ static void TestRoundDownKeepsPhase() {
 
 static void TestRoundUpRecordsToTheLine() {
   Rig r;
+  r.Do(CMD_FIT_LENGTH, 0, 1);         // rounding to the first loop
   r.Do(CMD_ACTION, 0); r.Run(1000, 0); r.Do(CMD_ACTION, 0);
   r.Do(CMD_ACTION, 2);
   r.Run(1700, 2);                 // early: rounds up to 2 loops
@@ -313,6 +315,7 @@ static void TestClockLossFallsBackToFree() {
 
 static void TestFreeQuantiseWaitsForMasterLoop() {
   Rig r;
+  r.Do(CMD_FIT_LENGTH, 0, 1);         // rounding to the first loop
   r.Do(CMD_QUANTIZE, 0, Q_BAR);
   r.Do(CMD_ACTION, 0); r.Run(1000, 0); r.Do(CMD_ACTION, 0);  // master 1000, immediate
   CHECK_EQ(r.e.master_length(), 1000);
@@ -326,6 +329,7 @@ static void TestFreeQuantiseWaitsForMasterLoop() {
 
 static void TestFreeQuantiseArmsForLongLoops() {
   Rig r(200000);
+  r.Do(CMD_FIT_LENGTH, 0, 1);         // rounding to the first loop
   r.Do(CMD_QUANTIZE, 0, Q_BAR);
   r.Do(CMD_ACTION, 0); r.Run(40000, 0); r.Do(CMD_ACTION, 0);  // master 40000
   r.Run(20000);
@@ -540,6 +544,7 @@ static void TestMotorGlidesAndStops() {
 
 static void TestFreeQuantiseInReverse() {
   Rig r(200000);
+  r.Do(CMD_FIT_LENGTH, 0, 1);         // rounding to the first loop
   r.Do(CMD_QUANTIZE, 0, Q_BAR);
   r.Do(CMD_ACTION, 0); r.Run(40000, 0); r.Do(CMD_ACTION, 0);
   r.Run(20000);
@@ -624,7 +629,7 @@ static void TestStutterRepeatsAWindow() {
   Rig r(50000);
   r.Do(CMD_ACTION, 0); r.Run(32000, Rig::kNoise); r.Do(CMD_ACTION, 0);  // no repeats
   r.Do(CMD_MOD, 0, MOD_STUTTER);
-  r.Do(CMD_MOD_AMOUNT, 0, 1000);       // 1/16 of the loop = 2000 frames
+  r.Do(CMD_STUTTER_DIV, 0, 4);         // 1/16 of the loop = 2000 frames
   r.Run(3000);                         // settle into the window
   r.Run(4000);
   int diffs = 0;
@@ -674,8 +679,9 @@ static void TestHissOnlyWithTape() {
 static void TestCvSpeedIsVoltPerOctave() {
   Rig r;
   RecordSine(r);
-  const int32_t fx0[FX_COUNT] = {}, lv0[kTracks] = {};
-  r.e.SetMods(0.5f, fx0, lv0);         // -1 V
+  Mods m;
+  m.speed_mul = 0.5f;                  // -1 V
+  r.e.SetMods(m);
   const uint32_t p0 = r.e.track(0).pos;
   r.Run(1000);
   CHECK_EQ(r.e.track(0).pos, (p0 + 500) % 2000);
@@ -685,14 +691,14 @@ static void TestCvLevelAndFx() {
   Rig r;
   r.Do(CMD_ACTION, 0); r.Run(3000, Rig::kDC); r.Do(CMD_ACTION, 0);
   r.Run(3000);
-  const int32_t fx0[FX_COUNT] = {}, lv[kTracks] = {-kUnity / 2, 0, 0, 0};
-  r.e.SetMods(1.0f, fx0, lv);
+  Mods m;
+  m.level_add[0] = -kUnity / 2;
+  r.e.SetMods(m);
   r.Run(500);
   CHECK(std::abs(r.outL[400] - 500) <= 2);  // half level
-  int32_t fx[FX_COUNT] = {};
-  fx[FX_TONE] = 1000;
-  const int32_t lv0[kTracks] = {};
-  r.e.SetMods(1.0f, fx, lv0);
+  Mods m2;
+  m2.fx_add[FX_TONE] = 1000;
+  r.e.SetMods(m2);
   CHECK_EQ(r.e.fx(FX_TONE), 1000);
 }
 
@@ -729,6 +735,124 @@ static void TestResetLoadAndLock() {
   CHECK_EQ(r.outL[200], 777);
   CHECK_EQ(r.e.track(0).pos, r.e.track(2).pos);  // started together
   CHECK_EQ(r.e.undo_kind(), UNDO_NONE);
+}
+
+// ---------- own lengths, immediate triggers ----------
+
+static void TestEachTrackKeepsItsOwnLength() {
+  Rig r;
+  r.Do(CMD_QUANTIZE, 0, Q_BAR);        // no clock: still immediate
+  r.Do(CMD_ACTION, 0); r.Run(1000, 0); r.Do(CMD_ACTION, 0);
+  r.Run(333);
+  r.Do(CMD_ACTION, 1);
+  CHECK_EQ(r.e.track(1).state, TRACK_RECORDING);
+  r.Run(2345, 1);
+  r.Do(CMD_ACTION, 1);
+  CHECK_EQ(r.e.track(1).state, TRACK_PLAYING);
+  CHECK_EQ(r.e.track(1).length, 2345);
+  CHECK_EQ(r.e.track(0).length, 1000);
+  CHECK_EQ(r.e.track(1).pos, 0);
+}
+
+static void TestTriggersAreImmediateUnderClock() {
+  Rig r(200000);
+  r.Do(CMD_QUANTIZE, 0, Q_BAR);
+  r.StartClock(120.0, 0);
+  r.Run(44100 + 10000);
+  r.e.Apply({CMD_ACTION, 0, 1});       // from TR1
+  CHECK_EQ(r.e.track(0).state, TRACK_RECORDING);
+  r.Run(12345, 0);
+  r.e.Apply({CMD_ACTION, 0, 1});
+  CHECK_EQ(r.e.track(0).state, TRACK_PLAYING);
+  CHECK_EQ(r.e.track(0).length, 12345);
+  r.Do(CMD_ACTION, 1);                 // Z still waits for the bar
+  CHECK(r.e.track(1).armed);
+  r.Do(CMD_TRIG_QUANTIZE, 0, 1);
+  r.e.Apply({CMD_ACTION, 2, 1});       // and triggers can too
+  CHECK(r.e.track(2).armed);
+}
+
+// ---------- crusher, stutter position, track speed ----------
+
+static void TestBitsAndRateCrush() {
+  Rig r;
+  r.Do(CMD_ACTION, 0); r.Run(4000, Rig::kSine); r.Do(CMD_ACTION, 0);
+  r.e.Apply({CMD_FX, FX_BITS, 1000});  // 15 bits gone: 1-bit
+  r.Run(1000);
+  for (int j = 200; j < 1000; ++j) CHECK(r.outL[j] == 0 || r.outL[j] == -32768);
+  r.e.Apply({CMD_FX, FX_BITS, 0});
+  r.e.Apply({CMD_FX, FX_RATE, 1000});  // hold each sample 16x
+  r.Run(1000);
+  int changes = 0;
+  for (int j = 1; j < 1000; ++j) changes += r.outL[j] != r.outL[j - 1];
+  CHECK(changes <= 1000 / 16 + 2);
+  CHECK(changes >= 1000 / 16 - 2);
+}
+
+static void TestStutterPositionPicksTheWindow() {
+  Rig r(70000);
+  r.Do(CMD_ACTION, 0); r.Run(64000, Rig::kNoise); r.Do(CMD_ACTION, 0);
+  const uint32_t start = 0;  // recording started at frame 0: loop index i = input at i
+  r.Do(CMD_MOD, 0, MOD_STUTTER);
+  r.Do(CMD_STUTTER_DIV, 0, 6);         // 1/64 = 1000 frames
+  r.Do(CMD_STUTTER_POS, 0, 37);        // window 37: loop frames 37000..37999
+  r.Run(3000);
+  int mismatches = 0;
+  for (int j = 0; j < 3000; ++j) {
+    const uint32_t ph = (r.e.track(0).pos + 64000 - 3000 + j) % 64000;
+    const uint32_t idx = 37000 + ph % 1000;
+    const int rel = ph % 1000;
+    if (rel < 100 || rel > 900 || j < 100) continue;   // crossfades at the wrap
+    if (r.outL[j] != Rig::Sig(start + idx, Rig::kNoise)) ++mismatches;
+  }
+  CHECK_EQ(mismatches, 0);
+}
+
+static void TestCvScrubsTheStutterWindow() {
+  Rig r(70000);
+  r.Do(CMD_ACTION, 0); r.Run(64000, Rig::kNoise); r.Do(CMD_ACTION, 0);
+  r.Do(CMD_MOD, 0, MOD_STUTTER);
+  r.Do(CMD_STUTTER_DIV, 0, 3);         // 1/8 = 8000 frames
+  r.Do(CMD_STUTTER_POS, 0, 1);
+  r.Run(128);
+  CHECK_EQ(r.e.track(0).anchor >> 32, 8000);
+  Mods m;
+  m.stutter_pos_add[0] = 0.5f;         // half the loop further on: window 5
+  r.e.SetMods(m);
+  CHECK_EQ(r.e.track(0).anchor >> 32, 40000);
+}
+
+static void TestTrackSpeedRidesOnGlobal() {
+  Rig r;
+  r.Do(CMD_ACTION, 0); r.Run(2000, 0); r.Do(CMD_ACTION, 0);
+  r.Do(CMD_ACTION, 1); r.Run(2000, 1); r.Do(CMD_ACTION, 1);
+  r.Do(CMD_TRACK_SPEED, 1, 500);       // B at half speed
+  const uint32_t a0 = r.e.track(0).pos, b0 = r.e.track(1).pos;
+  r.Run(1000);
+  CHECK_EQ(r.e.track(0).pos, (a0 + 1000) % 2000);
+  CHECK_EQ(r.e.track(1).pos, (b0 + 500) % 2000);
+  r.Do(CMD_SPEED, 0, 2000);            // global 2x: A at 2x, B at 1x
+  const uint32_t a1 = r.e.track(0).pos, b1 = r.e.track(1).pos;
+  r.Run(1000);
+  CHECK_EQ(r.e.track(0).pos, (a1 + 2000) % 2000);
+  CHECK_EQ(r.e.track(1).pos, (b1 + 1000) % 2000);
+  r.Do(CMD_TRACK_SPEED, 1, -1000);     // B reversed
+  const uint32_t b2 = r.e.track(1).pos;
+  r.Run(100);
+  CHECK_EQ(r.e.track(1).pos, (b2 + 2000 - 200) % 2000);
+  Mods m;
+  m.track_speed_mul[0] = 0.5f;         // CV halves A
+  r.e.SetMods(m);
+  const uint32_t a3 = r.e.track(0).pos;
+  r.Run(100);
+  CHECK_EQ(r.e.track(0).pos, (a3 + 100) % 2000);
+}
+
+static void TestRecordingFollowsTrackSpeed() {
+  Rig r;
+  r.Do(CMD_TRACK_SPEED, 2, 500);
+  r.Do(CMD_ACTION, 2); r.Run(4000, Rig::kSine); r.Do(CMD_ACTION, 2);
+  CHECK(r.e.track(2).length >= 1999 && r.e.track(2).length <= 2001);
 }
 
 int main() {
@@ -772,6 +896,13 @@ int main() {
   TestCvLevelAndFx();
   TestEnvelopeAndWrapsForCvOuts();
   TestResetLoadAndLock();
+  TestEachTrackKeepsItsOwnLength();
+  TestTriggersAreImmediateUnderClock();
+  TestBitsAndRateCrush();
+  TestStutterPositionPicksTheWindow();
+  TestCvScrubsTheStutterWindow();
+  TestTrackSpeedRidesOnGlobal();
+  TestRecordingFollowsTrackSpeed();
   if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
   std::printf("tape engine: all tests passed\n");
   return 0;

@@ -15,9 +15,11 @@
 //  * MIDI clock locked: actions (record / stop / overdub) are quantised to the
 //    clock grid (beat, bar, 2 or 4 bars). Loops are whole grid units long and
 //    are pulled back into phase with the clock if they drift.
-//  * Free: the first loop recorded sets the master length. With quantise on,
-//    later actions wait for the master loop to come round; loop lengths are
-//    rounded to whole multiples of the master.
+//  * Free: by default every loop is exactly as long as you recorded it, and
+//    actions happen the moment you press. With "fit" lengths, the first loop
+//    sets the master length, later loops are rounded to whole multiples of it
+//    and, with quantise on, actions wait for the master loop to come round.
+// Trigger inputs act immediately unless trigger quantise is on.
 // Either way, pressing slightly *after* a boundary (within the grace window)
 // counts as on it: the audio since the boundary comes from a pre-roll buffer.
 //
@@ -103,7 +105,19 @@ static constexpr int kSlices = 8;  // Scramble cuts the loop into this many
 // Global tape effects, CMD_FX (track field = which), arg 0..1000
 enum TapeFx : uint8_t {
   FX_WOW, FX_FLUTTER, FX_DRIVE, FX_TONE, FX_HISS, FX_DROPOUTS,
-  FX_FEEDBACK, FX_GENLOSS, FX_COUNT
+  FX_FEEDBACK, FX_GENLOSS, FX_BITS, FX_RATE, FX_COUNT
+};
+
+static constexpr int kStutterMaxShift = 6;  // windows of 1/2 .. 1/64 of the loop
+
+// Modulation from CV, applied at the start of each block (see SetMods)
+struct Mods {
+  float speed_mul = 1.0f;                 // global speed multiplier
+  int32_t fx_add[FX_COUNT] = {};          // added to each tape effect (0..1000 scale)
+  int32_t level_add[kTracks] = {};        // added to track levels (Q15)
+  float track_speed_mul[kTracks] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float stutter_pos_add[kTracks] = {};    // added to stutter position, in whole windows
+  int32_t chance_add[kTracks] = {};       // added to scramble chance (Q15)
 };
 
 struct Track {
@@ -142,10 +156,17 @@ struct Track {
 
   // modifier
   TrackMod mod = MOD_NONE;
-  int32_t mod_amt = kUnity / 2;  // Q15
+  int32_t mod_amt = kUnity / 2;  // Scramble chance, Q15
   int64_t read_off = 0;          // Scramble: offset of the current slice
   int32_t last_slice = -1;
-  int64_t anchor = 0;            // Stutter: window start
+  int64_t anchor = 0;            // Stutter: window start (-1: choose next frame)
+  int8_t stutter_shift = 4;      // Stutter window = loop >> shift (1/2 .. 1/64)
+  int8_t stutter_pos = -1;       // which window, or -1: the one playing when engaged
+  int8_t auto_pos = 0;           // the window "auto" picked
+
+  // own speed, multiplied with the global motor (sign = direction)
+  float speed = 1.0f;            // set on the track page
+  float speed_eff = 1.0f;        // x CV
 
   // overdub: generation-loss filter state
   int32_t lp[2] = {0, 0};
@@ -239,6 +260,11 @@ enum CommandType : uint8_t {
   CMD_LOCK,         // arg 0/1: while locked, record/play actions are ignored
   CMD_RESET_ALL,    // erase every track at once and forget undo (before a load)
   CMD_LOADED,       // a track's buffer has been filled: arg = length in frames
+  CMD_FIT_LENGTH,   // arg 0/1: free loops are rounded to the first loop (else own length)
+  CMD_TRIG_QUANTIZE,// arg 0/1: trigger inputs wait for the grid too (else immediate)
+  CMD_TRACK_SPEED,  // arg: track speed x 1000, negative = reverse
+  CMD_STUTTER_DIV,  // arg: 1..6 = window of 1/2 .. 1/64
+  CMD_STUTTER_POS,  // arg: window index, or -1 = auto
 };
 
 enum UndoKind : uint8_t { UNDO_NONE, UNDO_OVERDUB, UNDO_RECORD, UNDO_CLEAR };
@@ -321,7 +347,23 @@ public:
     if (c.track >= kTracks) return;
     Track &tr = tracks_[c.track];
     switch (c.type) {
-      case CMD_ACTION: Request(c.track); break;
+      case CMD_ACTION: Request(c.track, c.arg != 0); break;
+      case CMD_FIT_LENGTH: fit_length_ = c.arg != 0; break;
+      case CMD_TRIG_QUANTIZE: trig_quantize_ = c.arg != 0; break;
+      case CMD_TRACK_SPEED: {
+        const float v = c.arg / 1000.0f;
+        tr.speed = v > kMaxSpeed ? kMaxSpeed : (v < -kMaxSpeed ? -kMaxSpeed : v);
+        UpdateTrackSpeed(c.track);
+        break;
+      }
+      case CMD_STUTTER_DIV:
+        tr.stutter_shift = (int8_t)(c.arg < 1 ? 1 : (c.arg > kStutterMaxShift ? kStutterMaxShift : c.arg));
+        tr.anchor = -1;
+        break;
+      case CMD_STUTTER_POS:
+        tr.stutter_pos = (int8_t)(c.arg < -1 ? -1 : (c.arg > 63 ? 63 : c.arg));
+        tr.anchor = -1;
+        break;
       case CMD_CLEAR: Clear(c.track); break;
       case CMD_MUTE: tr.muted = c.arg != 0; break;
       case CMD_LEVEL: tr.level = c.arg < 0 ? 0 : (c.arg > kUnity ? kUnity : c.arg); break;
@@ -358,9 +400,8 @@ public:
         break;
       }
       case CMD_LOCK: case CMD_RESET_ALL: break;
-      case CMD_MOD_AMOUNT:
+      case CMD_MOD_AMOUNT:  // Scramble chance
         tr.mod_amt = (c.arg < 0 ? 0 : (c.arg > 1000 ? 1000 : c.arg)) * kUnity / 1000;
-        tr.anchor = -1;
         break;
     }
   }
@@ -368,15 +409,34 @@ public:
   // ---- CV modulation, set at block start (from the core ISR's readings).
   // speed_mul multiplies the set speed; fx_add is added to each tape effect
   // (0..1000 scale); level_add is added to each track's level (Q15).
-  void SetMods(float speed_mul, const int32_t *fx_add, const int32_t *level_add) {
-    speed_mul_ = speed_mul;
+  void SetMods(const Mods &m) {
+    speed_mul_ = m.speed_mul;
     for (int i = 0; i < FX_COUNT; ++i) {
-      if (fx_add[i] != fx_mod_[i]) {
-        fx_mod_[i] = fx_add[i];
+      if (m.fx_add[i] != fx_mod_[i]) {
+        fx_mod_[i] = m.fx_add[i];
         RecalcFx(i);
       }
     }
-    for (int k = 0; k < kTracks; ++k) level_mod_[k] = level_add[k];
+    for (int k = 0; k < kTracks; ++k) {
+      level_mod_[k] = m.level_add[k];
+      chance_mod_[k] = m.chance_add[k];
+      Track &tr = tracks_[k];
+      if (m.track_speed_mul[k] != track_speed_cv_[k]) {
+        track_speed_cv_[k] = m.track_speed_mul[k];
+        UpdateTrackSpeed(k);
+      }
+      // stutter scrub: whole windows, wrapped into range
+      const int n = 1 << tr.stutter_shift;
+      const int base = tr.stutter_pos >= 0 ? tr.stutter_pos % n : tr.auto_pos % n;
+      int idx = (base + (int)lroundf(m.stutter_pos_add[k] * n)) % n;
+      if (idx < 0) idx += n;
+      if (idx != stutter_idx_[k]) {
+        stutter_idx_[k] = idx;
+        if (tr.mod == MOD_STUTTER && tr.anchor >= 0 && tr.length) {
+          tr.anchor = (((int64_t)tr.length << 32) >> tr.stutter_shift) * idx;
+        }
+      }
+    }
   }
 
   // ---- MIDI clock, at block start. `frame` is the estimated frame (on the
@@ -453,7 +513,7 @@ public:
             DoAction(k, 0, -1);
           } else {
             const uint32_t m = ref.pos % master_length_;
-            const bool wrapped = speed_ >= 0 ? m < tr.wrap_last : m > tr.wrap_last;
+            const bool wrapped = speed_ * ref.speed_eff >= 0 ? m < tr.wrap_last : m > tr.wrap_last;
             tr.wrap_last = m;
             if (wrapped) {
               tr.armed = false;
@@ -511,6 +571,7 @@ public:
   // ---- status, read by the UI
   const Track &track(int i) const { return tracks_[i]; }
   bool locked() const { return locked_; }
+  bool fit_length() const { return fit_length_; }
   uint32_t master_length() const { return master_length_; }
   int64_t now() const { return now_; }
   bool running() const { return running_; }
@@ -535,7 +596,12 @@ public:
   // Position in the master loop, 0..1 (for the reels)
   float master_phase() const {
     const int32_t p = MasterPos();
-    return p < 0 ? 0.0f : (float)p / (float)master_length_;
+    if (p >= 0) return (float)p / (float)master_length_;
+    for (int i = 0; i < kTracks; ++i) {  // own-length loops: follow the first one playing
+      const Track &tr = tracks_[i];
+      if (tr.has_audio() && !tr.hidden && tr.length) return (float)tr.pos / (float)tr.length;
+    }
+    return 0.0f;
   }
 
   int UnitTicks() const {
@@ -566,11 +632,23 @@ private:
   int32_t prev_il_ = 0, prev_ir_ = 0;  // last frame's input, for interpolated writes
 
   // ---- tape character
-  int32_t fx_base_[FX_COUNT] = {0, 0, 0, 0, 0, 0, 1000, 0};  // settings, 0..1000
+  int32_t fx_base_[FX_COUNT] = {0, 0, 0, 0, 0, 0, 1000, 0, 0, 0};  // settings, 0..1000
   int32_t fx_mod_[FX_COUNT] = {};                            // from CV
-  int32_t fx_[FX_COUNT] = {0, 0, 0, 0, 0, 0, 1000, 0};      // effective
+  int32_t fx_[FX_COUNT] = {0, 0, 0, 0, 0, 0, 1000, 0, 0, 0};      // effective
   float speed_mul_ = 1.0f;                                   // from CV
+  float track_speed_cv_[kTracks] = {1.0f, 1.0f, 1.0f, 1.0f}; // from CV
+  int32_t chance_mod_[kTracks] = {};                         // from CV, Q15
+  int stutter_idx_[kTracks] = {-1, -1, -1, -1};             // current window (with CV)
+
+  void UpdateTrackSpeed(int k) {
+    Track &tr = tracks_[k];
+    tr.speed_eff = tr.speed * track_speed_cv_[k];
+    if (tr.speed_eff > kMaxSpeed) tr.speed_eff = kMaxSpeed;
+    if (tr.speed_eff < -kMaxSpeed) tr.speed_eff = -kMaxSpeed;
+  }
   bool locked_ = false;                                      // loading from SD
+  bool fit_length_ = false;      // round free loops to multiples of the first
+  bool trig_quantize_ = false;   // trigger inputs wait for the grid
   int32_t level_mod_[kTracks] = {};                          // from CV, Q15
   bool fx_active_ = false;       // any output colouring on
   int32_t feedback_ = kUnity;    // overdub: how much of the old layer stays
@@ -579,6 +657,10 @@ private:
   float wow_phase_ = 0, flutter_phase_ = 0, wow_rate_ = 0.5f, wow_drift_ = 0;
   float tone_a_ = 1.0f, tone_l1_ = 0, tone_l2_ = 0, tone_r1_ = 0, tone_r2_ = 0;
   float drive_ = 0;
+  int crush_bits_ = 0;              // Bits: low bits discarded (0..15)
+  float deci_step_ = 1.0f;          // Rate: 1 / hold length
+  float deci_phase_ = 1.0f;
+  int32_t deci_l_ = 0, deci_r_ = 0;
   float hiss_amp_ = 0, hiss_lp_ = 0;
   float drop_gain_ = 1.0f, drop_target_ = 1.0f;
   int32_t drop_left_ = 0;
@@ -612,6 +694,8 @@ private:
         break;
       }
       case FX_DRIVE: drive_ = x; break;
+      case FX_BITS: crush_bits_ = (int)lroundf(x * 15.0f); break;    // bits thrown away
+      case FX_RATE: deci_step_ = 1.0f / (1.0f + 15.0f * x); break;   // hold 1..16 samples
       case FX_HISS: hiss_amp_ = x * x * 600.0f; break;  // up to about -35 dBFS
       case FX_FEEDBACK: feedback_ = v * kUnity / 1000; break;
       case FX_GENLOSS: {
@@ -621,7 +705,8 @@ private:
       }
       default: break;
     }
-    fx_active_ = fx_[FX_TONE] || fx_[FX_DRIVE] || fx_[FX_HISS] || fx_[FX_DROPOUTS];
+    fx_active_ = fx_[FX_TONE] || fx_[FX_DRIVE] || fx_[FX_HISS] || fx_[FX_DROPOUTS] ||
+                 fx_[FX_BITS] || fx_[FX_RATE];
   }
 
   // Wow (slow, wandering) and flutter (fast) as a playback-head offset.
@@ -677,6 +762,25 @@ private:
       x = x > 3.0f ? 3.0f : (x < -3.0f ? -3.0f : x);
       fr = x * (27.0f + x * x) / (27.0f + 9.0f * x * x) * 32768.0f * make_up;
     }
+    if (deci_step_ < 1.0f || crush_bits_) {
+      // Lo-fi, as in Phazerville's Glitch: sample-and-hold rate reduction
+      // (fractional here, so sweeps are smooth) and bit-depth reduction
+      deci_phase_ += deci_step_;
+      if (deci_phase_ >= 1.0f) {
+        deci_phase_ -= 1.0f;
+        int32_t a = (int32_t)fl, b = (int32_t)fr;
+        a = a > 32767 ? 32767 : (a < -32768 ? -32768 : a);
+        b = b > 32767 ? 32767 : (b < -32768 ? -32768 : b);
+        if (crush_bits_) {
+          a = (a >> crush_bits_) * (1 << crush_bits_);
+          b = (b >> crush_bits_) * (1 << crush_bits_);
+        }
+        deci_l_ = a;
+        deci_r_ = b;
+      }
+      fl = (float)deci_l_;
+      fr = (float)deci_r_;
+    }
     if (hiss_amp_ > 0.0f && any_tape) {
       const float n = (RandUnit() - 0.5f) * 2.0f;
       hiss_lp_ += (n - hiss_lp_) * 0.6f;  // takes the harshest top off
@@ -714,7 +818,7 @@ private:
         if (cur >= kSlices) cur = kSlices - 1;
         if (cur != tr.last_slice) {
           tr.last_slice = cur;
-          if ((int32_t)(Rand() & 0x7fff) < tr.mod_amt) {
+          if ((int32_t)(Rand() & 0x7fff) < tr.mod_amt + chance_mod_[(int)(&tr - tracks_)]) {
             tr.read_off = (int64_t)((int32_t)(Rand() % kSlices) - cur) * sl;
           } else {
             tr.read_off = 0;
@@ -724,11 +828,22 @@ private:
         break;
       }
       case MOD_STUTTER: {
-        // repeat a window of 1/2 .. 1/16 of the loop
-        const int shift = 1 + (tr.mod_amt * 4 - 1) / kUnity;  // 1..4
-        const int64_t w = len >> (shift > 4 ? 4 : shift);
+        // repeat one window of 1/2 .. 1/64 of the loop
+        const int64_t w = len >> tr.stutter_shift;
         if (w <= 0) break;
-        if (tr.anchor < 0) tr.anchor = (ph / w) * w;
+        if (tr.anchor < 0) {
+          const int n = 1 << tr.stutter_shift;
+          int idx;
+          if (tr.stutter_pos >= 0) {
+            idx = tr.stutter_pos % n;
+          } else {  // auto: the window playing right now
+            tr.auto_pos = (int8_t)((ph / w) % n);
+            idx = tr.auto_pos;
+          }
+          const int k = (int)(&tr - tracks_);
+          stutter_idx_[k] = -1;  // let SetMods re-apply any CV offset
+          tr.anchor = w * idx;
+        }
         int64_t rel = (ph - tr.anchor) % w;
         if (rel < 0) rel += w;
         rp = tr.anchor + rel;
@@ -991,13 +1106,20 @@ private:
     return true;
   }
 
-  void ProcessTrack(int k, int32_t il, int32_t ir, int64_t step, int32_t &mix_l, int32_t &mix_r) {
+  void ProcessTrack(int k, int32_t il, int32_t ir, int64_t global_step, int32_t &mix_l, int32_t &mix_r) {
     Track &tr = tracks_[k];
     if (!tr.buf) return;
+    // this track's own speed rides on the global motor
+    const int64_t step = tr.speed_eff == 1.0f ? global_step
+                       : (int64_t)((double)global_step * (double)tr.speed_eff);
 
     tr.rec_gain = Ramp(tr.rec_gain, tr.writing() ? kUnity : 0);
     int32_t level = tr.level + level_mod_[k];
     level = level < 0 ? 0 : (level > kUnity ? kUnity : level);
+    {  // a track crawling to a stop fades out, like the whole tape does
+      const float as = tr.speed_eff < 0 ? -tr.speed_eff : tr.speed_eff;
+      if (as < 0.05f) level = (int32_t)(level * as * 20.0f);
+    }
     tr.play_gain = Ramp(tr.play_gain, (tr.has_audio() && !tr.muted && !tr.hidden) ? level : 0);
 
     switch (tr.state) {
@@ -1089,7 +1211,8 @@ private:
   }
 
   // An action was requested now: do it, or wait for the next boundary.
-  void Request(int k) {
+  // `trigger`: from a trigger input (immediate unless trig_quantize_)
+  void Request(int k, bool trigger = false) {
     Track &tr = tracks_[k];
     if (!tr.buf || undo_.job || locked_) return;
     if (tr.hidden) {  // looks empty to the player: start afresh
@@ -1103,7 +1226,8 @@ private:
     if (tr.state == TRACK_CLOSING) return;
     running_ = true;
 
-    if (quantize_ != Q_OFF && clock_.locked) {
+    const bool quantize = quantize_ != Q_OFF && (!trigger || trig_quantize_);
+    if (quantize && clock_.locked) {
       const int32_t unit = UnitTicks();
       const double p = clock_.TickPos(now_);
       const int32_t last = (int32_t)floor(p / unit) * unit;
@@ -1123,7 +1247,7 @@ private:
       return;
     }
 
-    if (quantize_ != Q_OFF && tr.state != TRACK_RECORDING) {
+    if (quantize && fit_length_ && tr.state != TRACK_RECORDING) {
       const int ref = MasterRef();
       if (ref >= 0) {
         const uint32_t mpos = tracks_[ref].pos % master_length_;
@@ -1221,8 +1345,9 @@ private:
       return;
     }
     tr.synced = false;
-    if (master_length_ == 0) {
-      master_length_ = recorded;
+    if (master_length_ == 0 || !fit_length_) {
+      // its own length (the first loop still sets the reels' reference)
+      if (master_length_ == 0) master_length_ = recorded;
       FinishLoop(k, recorded);
       return;
     }
@@ -1274,7 +1399,7 @@ private:
     const double p = clock_.TickPos(now_);
     for (int k = 0; k < kTracks; ++k) {
       Track &tr = tracks_[k];
-      if (!tr.synced || !tr.has_audio() || !tr.length) continue;
+      if (!tr.synced || !tr.has_audio() || !tr.length || tr.speed_eff != 1.0f) continue;
       const double frames = (p - tr.start_tick) * clock_.period;
       int64_t expected = (int64_t)llround(frames) % (int64_t)tr.length;
       if (expected < 0) expected += tr.length;

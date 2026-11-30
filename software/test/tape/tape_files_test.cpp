@@ -44,6 +44,7 @@ int main(int argc, char **argv) {
   CHECK(files.count() == 0);
   SessionTrack meta[kTracks];
   meta[0].level = 80; meta[2].mod = MOD_STUTTER; meta[2].amount = 75; meta[2].muted = true;
+  meta[2].speed = -500; meta[2].stutter_div = 6; meta[2].stutter_pos = 33;
   CHECK(files.StartSave(meta));
   int steps = 0;
   while (files.busy() && steps++ < 10000) files.Step();
@@ -80,6 +81,8 @@ int main(int argc, char **argv) {
   CHECK(std::equal(c.begin(), c.end(), mem.begin() + 2 * 2 * kCap));
   CHECK(files.session(0).level == 80);
   CHECK(files.session(2).mod == MOD_STUTTER && files.session(2).amount == 75 && files.session(2).muted);
+  CHECK(files.session(2).speed == -500 && files.session(2).stutter_div == 6 && files.session(2).stutter_pos == 33);
+  CHECK(files.session(0).speed == 1000 && files.session(0).stutter_pos == -1);
   CHECK(!deck.e.locked());
 
   // a second save goes in T002

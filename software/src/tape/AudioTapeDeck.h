@@ -56,10 +56,10 @@ public:
   }
 
   // CV modulation from the core ISR, picked up at the next block
-  void SetCv(float speed_mul, const int32_t *fx_add, const int32_t *level_add) {
-    cv_speed_mul_ = speed_mul;
-    for (int i = 0; i < tape::FX_COUNT; ++i) cv_fx_[i] = fx_add[i];
-    for (int k = 0; k < tape::kTracks; ++k) cv_level_[k] = level_add[k];
+  void SetCv(const tape::Mods &m) {
+    __asm__ volatile("" ::: "memory");
+    cv_ = m;
+    __asm__ volatile("" ::: "memory");
   }
 
   const tape::TapeEngine &engine() const { return engine_; }
@@ -71,10 +71,9 @@ public:
       tail_ = (tail_ + 1) % kQueueSize;
     }
     {
-      int32_t fx[tape::FX_COUNT], lv[tape::kTracks];
-      for (int i = 0; i < tape::FX_COUNT; ++i) fx[i] = cv_fx_[i];
-      for (int k = 0; k < tape::kTracks; ++k) lv[k] = cv_level_[k];
-      engine_.SetMods(cv_speed_mul_, fx, lv);
+      __asm__ volatile("" ::: "memory");
+      const tape::Mods m = cv_;  // a torn copy is harmless: it's refreshed every tick
+      engine_.SetMods(m);
     }
 
     // MIDI clock: convert arrival time to a frame on the engine timeline. The
@@ -96,7 +95,7 @@ public:
 
     const uint32_t actions = __atomic_exchange_n(&pending_actions_, 0u, __ATOMIC_RELAXED);
     for (int k = 0; k < tape::kTracks; ++k) {
-      if (actions & (1u << k)) engine_.Apply(tape::Command{tape::CMD_ACTION, (uint8_t)k, 0});
+      if (actions & (1u << k)) engine_.Apply(tape::Command{tape::CMD_ACTION, (uint8_t)k, 1});  // from a trigger
     }
 
     audio_block_t *in_l = receiveReadOnly(0);
@@ -128,7 +127,5 @@ private:
   volatile uint32_t head_ = 0;
   volatile uint32_t tail_ = 0;
   uint32_t pending_actions_ = 0;
-  volatile float cv_speed_mul_ = 1.0f;
-  volatile int32_t cv_fx_[tape::FX_COUNT] = {};
-  volatile int32_t cv_level_[tape::kTracks] = {};
+  tape::Mods cv_;
 };

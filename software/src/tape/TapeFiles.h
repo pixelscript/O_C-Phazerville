@@ -31,6 +31,9 @@ struct SessionTrack {
   int mod = 0;
   int amount = 50;      // percent
   bool muted = false;
+  int speed = 1000;     // track speed x 1000, negative = reverse
+  int stutter_div = 4;
+  int stutter_pos = -1;
 };
 
 class TapeFiles {
@@ -200,8 +203,8 @@ private:
     f.printf("tape 1\nrate %lu\nmaster %lu\n", (unsigned long)sample_rate_, (unsigned long)master);
     for (int k = 0; k < kTracks; ++k) {
       const SessionTrack &s = session_[k];
-      f.printf("%c %lu %d %d %d %d\n", "ABCD"[k], (unsigned long)s.length, s.level, s.mod,
-               s.amount, s.muted ? 1 : 0);
+      f.printf("%c %lu %d %d %d %d %d %d %d\n", "ABCD"[k], (unsigned long)s.length, s.level,
+               s.mod, s.amount, s.muted ? 1 : 0, s.speed, s.stutter_div, s.stutter_pos);
     }
     f.close();
     return true;
@@ -227,8 +230,11 @@ private:
       if (line[1] == ' ' && line[0] >= 'A' && line[0] <= 'D') {
         SessionTrack &s = session_[line[0] - 'A'];
         unsigned long len = 0;
-        int lv = 100, mod = 0, amt = 50, mute = 0;
-        sscanf(line + 2, "%lu %d %d %d %d", &len, &lv, &mod, &amt, &mute);
+        int lv = 100, mod = 0, amt = 50, mute = 0, spd = 1000, div = 4, pos = -1;
+        sscanf(line + 2, "%lu %d %d %d %d %d %d %d", &len, &lv, &mod, &amt, &mute, &spd, &div, &pos);
+        s.speed = constrain(spd, -2000, 2000);
+        s.stutter_div = constrain(div, 1, (int)kStutterMaxShift);
+        s.stutter_pos = constrain(pos, -1, (1 << s.stutter_div) - 1);
         s.length = len;
         s.level = constrain(lv, 0, 100);
         s.mod = constrain(mod, 0, (int)MOD_COUNT - 1);

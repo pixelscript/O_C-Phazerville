@@ -44,7 +44,7 @@ public:
   static constexpr uint32_t kPrerollFrames = kSampleRate / 4;  // > grace window
 
   enum Page : uint8_t {
-    PAGE_DECK, PAGE_TRACK, PAGE_FX, PAGE_TAPES, PAGE_SETTINGS, PAGE_SYSTEM, PAGE_COUNT
+    PAGE_DECK, PAGE_TRACK, PAGE_FX, PAGE_CV, PAGE_TAPES, PAGE_SETTINGS, PAGE_SYSTEM, PAGE_COUNT
   };
 
   // ---- tapes on the SD card
@@ -58,22 +58,47 @@ public:
   bool settings_dirty_ = false;
   uint32_t settings_changed_ = 0;
 
-  // ---- track page: per-track level and modifier
-  enum TrackItem : uint8_t { TI_LEVEL, TI_MOD, TI_AMOUNT, TI_COUNT };
+  // ---- track page: per-track level, speed and modifier
+  // rows: Level, Speed, Reverse, Modifier, then Chance (scramble) or
+  // Window + Position (stutter)
+  enum TrackItem : uint8_t { TI_LEVEL, TI_SPEED, TI_REVERSE, TI_MOD, TI_P1, TI_P2 };
   int mod_[4] = {0, 0, 0, 0};
-  int mod_amt_[4] = {50, 50, 50, 50};  // percent
-  int track_cursor_ = 0;
+  int mod_amt_[4] = {50, 50, 50, 50};  // scramble chance, percent
+  int stutter_div_[4] = {4, 4, 4, 4};  // 1..6 = 1/2 .. 1/64
+  int stutter_pos_[4] = {-1, -1, -1, -1};  // window index, -1 = auto
+  float track_speed_[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  bool track_rev_[4] = {false, false, false, false};
+  int track_cursor_ = 0, track_scroll_ = 0;
 
   // ---- tape page: global character, percent (order = tape::TapeFx)
-  int fx_[tape::FX_COUNT] = {0, 0, 0, 0, 0, 0, 100, 0};
+  int fx_[tape::FX_COUNT] = {0, 0, 0, 0, 0, 0, 100, 0, 0, 0};
   int fx_cursor_ = 0, fx_scroll_ = 0;
+
+  // ---- CV page: what each of the 8 inputs controls
+  enum CvDest : uint8_t {
+    CVD_OFF, CVD_SPEED,
+    CVD_FX,                          // + tape::TapeFx
+    CVD_LEVEL = CVD_FX + tape::FX_COUNT,  // + track
+    CVD_TSPEED = CVD_LEVEL + 4,
+    CVD_STUTTER = CVD_TSPEED + 4,
+    CVD_CHANCE = CVD_STUTTER + 4,
+    CVD_COUNT = CVD_CHANCE + 4
+  };
+  static constexpr int kCvIns = 8;
+  int cv_map_[kCvIns] = {CVD_SPEED, CVD_FX + tape::FX_WOW, CVD_FX + tape::FX_TONE,
+                         CVD_FX + tape::FX_DRIVE, CVD_LEVEL, CVD_LEVEL + 1, CVD_LEVEL + 2,
+                         CVD_LEVEL + 3};
+  int cv_cursor_ = 0, cv_scroll_ = 0;
+  volatile float cv_volts_[kCvIns] = {};  // last readings, for the CV page
 
   // ---- settings (SD persistence comes in phase 7)
   enum ClockSource : uint8_t { SRC_ANY, SRC_DIN, SRC_USB, SRC_HOST, SRC_COUNT };
   enum Setting : uint8_t {
     SET_QUANTIZE, SET_BEATS, SET_CLOCK_SRC, SET_FOLLOW, SET_MONITOR,
-    SET_SPEED_MODE, SET_MOTOR, SET_OUTS, SET_COUNT
+    SET_SPEED_MODE, SET_MOTOR, SET_OUTS, SET_LENGTH, SET_TRIG, SET_COUNT
   };
+  bool fit_length_ = false;    // free loops rounded to the first loop (else own length)
+  bool trig_quantize_ = false; // TR1-4 wait for the grid (else immediate)
   bool outs_trig_ = false;     // CV outs 5-8: loop ramps (false) or loop-start triggers
   enum SpeedMode : uint8_t { SPEED_VARI, SPEED_SEMI, SPEED_RATIO, SPEED_MODE_COUNT };
   static constexpr int kMotors = 4;
@@ -107,6 +132,7 @@ public:
 
   // ---- UI state
   Page page_ = PAGE_DECK;
+  Page last_page_ = PAGE_TRACK;  // where holding right push on the deck returns to
   int selected_ = 0;
   bool muted_[kTracks] = {false, false, false, false};
   int level_[kTracks] = {100, 100, 100, 100};  // percent
@@ -170,6 +196,8 @@ public:
     Post(tape::CMD_BEATS, 0, beats_);
     Post(tape::CMD_FOLLOW, 0, follow_);
     Post(tape::CMD_MONITOR, 0, monitor_);
+    Post(tape::CMD_FIT_LENGTH, 0, fit_length_);
+    Post(tape::CMD_TRIG_QUANTIZE, 0, trig_quantize_);
     PushMotor();
     PushSpeed();
     for (int i = 0; i < tape::FX_COUNT; ++i) Post(tape::CMD_FX, i, fx_[i] * 10);
@@ -177,6 +205,9 @@ public:
       Post(tape::CMD_LEVEL, k, level_[k] * tape::kUnity / 100);
       Post(tape::CMD_MOD, k, mod_[k]);
       Post(tape::CMD_MOD_AMOUNT, k, mod_amt_[k] * 10);
+      Post(tape::CMD_STUTTER_DIV, k, stutter_div_[k]);
+      Post(tape::CMD_STUTTER_POS, k, stutter_pos_[k]);
+      PushTrackSpeed(k);
     }
   }
 
@@ -195,6 +226,14 @@ public:
     f.printf("quantize %d\nbeats %d\nclock %d\nfollow %d\nmonitor %d\n",
              quantize_, beats_, clock_src_, follow_ ? 1 : 0, monitor_ ? 1 : 0);
     f.printf("speedmode %d\nmotor %d\nouts %d\n", speed_mode_, motor_, outs_trig_ ? 1 : 0);
+    f.printf("fitlength %d\ntrigq %d\n", fit_length_ ? 1 : 0, trig_quantize_ ? 1 : 0);
+    f.print("cvmap");
+    for (int i = 0; i < kCvIns; ++i) f.printf(" %d", cv_map_[i]);
+    f.print("\ntracks2");
+    for (int k = 0; k < kTracks; ++k)
+      f.printf(" %d %d %d %d", (int)lroundf(track_speed_[k] * 1000.0f), track_rev_[k] ? 1 : 0,
+               stutter_div_[k], stutter_pos_[k]);
+    f.print("\n");
     f.print("fx");
     for (int i = 0; i < tape::FX_COUNT; ++i) f.printf(" %d", fx_[i]);
     f.print("\ntracks");
@@ -220,12 +259,33 @@ public:
       else if (sscanf(line, "speedmode %d", &v) == 1) speed_mode_ = constrain(v, 0, (int)SPEED_MODE_COUNT - 1);
       else if (sscanf(line, "motor %d", &v) == 1) motor_ = constrain(v, 0, kMotors - 1);
       else if (sscanf(line, "outs %d", &v) == 1) outs_trig_ = v != 0;
+      else if (sscanf(line, "fitlength %d", &v) == 1) fit_length_ = v != 0;
+      else if (sscanf(line, "trigq %d", &v) == 1) trig_quantize_ = v != 0;
       else if (!strncmp(line, "fx", 2)) {
         const char *p = line + 2;
         for (int i = 0; i < tape::FX_COUNT; ++i) {
           int used = 0;
           if (sscanf(p, " %d%n", &v, &used) != 1) break;
           fx_[i] = constrain(v, 0, 100);
+          p += used;
+        }
+      } else if (!strncmp(line, "cvmap", 5)) {
+        const char *p = line + 5;
+        for (int i = 0; i < kCvIns; ++i) {
+          int used = 0;
+          if (sscanf(p, " %d%n", &v, &used) != 1) break;
+          cv_map_[i] = constrain(v, 0, (int)CVD_COUNT - 1);
+          p += used;
+        }
+      } else if (!strncmp(line, "tracks2", 7)) {
+        const char *p = line + 7;
+        for (int k = 0; k < kTracks; ++k) {
+          int sp, rv, dv, ps, used = 0;
+          if (sscanf(p, " %d %d %d %d%n", &sp, &rv, &dv, &ps, &used) != 4) break;
+          track_speed_[k] = constrain(sp, 0, 2000) / 1000.0f;
+          track_rev_[k] = rv != 0;
+          stutter_div_[k] = constrain(dv, 1, (int)tape::kStutterMaxShift);
+          stutter_pos_[k] = constrain(ps, -1, (1 << stutter_div_[k]) - 1);
           p += used;
         }
       } else if (!strncmp(line, "tracks", 6)) {
@@ -290,6 +350,9 @@ public:
         meta[k].mod = mod_[k];
         meta[k].amount = mod_amt_[k];
         meta[k].muted = muted_[k];
+        meta[k].speed = (int)lroundf((track_rev_[k] ? -track_speed_[k] : track_speed_[k]) * 1000.0f);
+        meta[k].stutter_div = stutter_div_[k];
+        meta[k].stutter_pos = stutter_pos_[k];
       }
       files_.StartSave(meta);
       return;
@@ -312,6 +375,13 @@ public:
       mod_[k] = s.length ? s.mod : 0;
       mod_amt_[k] = s.length ? s.amount : 50;
       muted_[k] = s.length && s.muted;
+      track_speed_[k] = s.length ? fabsf(s.speed / 1000.0f) : 1.0f;
+      track_rev_[k] = s.length && s.speed < 0;
+      stutter_div_[k] = s.length ? s.stutter_div : 4;
+      stutter_pos_[k] = s.length ? s.stutter_pos : -1;
+      PushTrackSpeed(k);
+      Post(tape::CMD_STUTTER_DIV, k, stutter_div_[k]);
+      Post(tape::CMD_STUTTER_POS, k, stutter_pos_[k]);
       Post(tape::CMD_LEVEL, k, level_[k] * tape::kUnity / 100);
       Post(tape::CMD_MOD, k, mod_[k]);
       Post(tape::CMD_MOD_AMOUNT, k, mod_amt_[k] * 10);
@@ -335,34 +405,52 @@ public:
     if (selected) graphics.invertRect(0, y - 1, 128, 9);
   }
 
+  int TrackItems() const { return mod_[selected_] == tape::MOD_STUTTER ? 6 : mod_[selected_] ? 5 : 4; }
+
   void DrawTrackPage() const {
     static const char *const mods[tape::MOD_COUNT] = {"off", "scramble", "stutter"};
     const int t = selected_;
-    graphics.setPrintPos(70, 1);
-    graphics.print("track ");
+    graphics.setPrintPos(64, 1);
     graphics.print((char)("ABXY"[t]));
-    DrawRow(0, "Level", nullptr, track_cursor_ == TI_LEVEL, level_[t]);
-    DrawRow(1, "Modifier", mods[mod_[t]], track_cursor_ == TI_MOD);
-    if (mod_[t] == tape::MOD_STUTTER) {
-      static const char *const windows[] = {"1/2", "1/4", "1/8", "1/16"};
-      const int shift = mod_amt_[t] * 4 / 101;  // matches the engine's 1..4
-      DrawRow(2, "Window", windows[shift], track_cursor_ == TI_AMOUNT);
-    } else {
-      DrawRow(2, mod_[t] == tape::MOD_SCRAMBLE ? "Chance" : "Amount", nullptr,
-              track_cursor_ == TI_AMOUNT, mod_amt_[t]);
-    }
     const tape::Track *tr = Trk(t);
-    graphics.setPrintPos(2, 46);
     if (tr && tr->visible() && tr->length) {
-      graphics.print("Loop ");
+      graphics.print(" ");
       PrintSeconds(tr->length);
-      if (tr->synced) graphics.print(" sync");
-      if (muted_[t]) graphics.print(" muted");
     } else {
-      graphics.print("Empty");
+      graphics.print(" empty");
     }
-    graphics.setPrintPos(2, 55);
-    graphics.print("A/B/X/Y: pick track");
+    char buf[12];
+    for (int row = 0; row < 5; ++row) {
+      const int i = track_scroll_ + row;
+      if (i >= TrackItems()) break;
+      const bool sel = i == track_cursor_;
+      switch (i) {
+        case TI_LEVEL: DrawRow(row, "Level", nullptr, sel, level_[t]); break;
+        case TI_SPEED:
+          FormatSpeed(buf, sizeof(buf), track_speed_[t]);
+          DrawRow(row, "Speed", buf, sel);
+          break;
+        case TI_REVERSE: DrawRow(row, "Reverse", track_rev_[t] ? "on" : "off", sel); break;
+        case TI_MOD: DrawRow(row, "Modifier", mods[mod_[t]], sel); break;
+        case TI_P1:
+          if (mod_[t] == tape::MOD_STUTTER) {
+            snprintf(buf, sizeof(buf), "1/%d", 1 << stutter_div_[t]);
+            DrawRow(row, "Window", buf, sel);
+          } else {
+            DrawRow(row, "Chance", nullptr, sel, mod_amt_[t]);
+          }
+          break;
+        case TI_P2:
+          if (stutter_pos_[t] < 0) snprintf(buf, sizeof(buf), "auto");
+          else snprintf(buf, sizeof(buf), "%d of %d", stutter_pos_[t] + 1, 1 << stutter_div_[t]);
+          DrawRow(row, "Position", buf, sel);
+          break;
+      }
+    }
+    if (track_scroll_ + 5 < TrackItems()) {  // more below
+      graphics.drawLine(122, 60, 125, 63);
+      graphics.drawLine(125, 63, 128, 60);
+    }
   }
 
   void EditTrack(int delta) {
@@ -373,20 +461,79 @@ public:
         level_[t] = constrain(level_[t] + delta * 5, 0, 100);
         Post(tape::CMD_LEVEL, t, level_[t] * tape::kUnity / 100);
         break;
+      case TI_SPEED:
+        track_speed_[t] = StepSpeed(track_speed_[t], delta);
+        PushTrackSpeed(t);
+        break;
+      case TI_REVERSE:
+        track_rev_[t] = delta > 0;
+        PushTrackSpeed(t);
+        break;
       case TI_MOD:
         mod_[t] = constrain(mod_[t] + delta, 0, (int)tape::MOD_COUNT - 1);
         Post(tape::CMD_MOD, t, mod_[t]);
         break;
-      case TI_AMOUNT:
-        mod_amt_[t] = constrain(mod_amt_[t] + delta * (mod_[t] == tape::MOD_STUTTER ? 25 : 5), 0, 100);
-        Post(tape::CMD_MOD_AMOUNT, t, mod_amt_[t] * 10);
+      case TI_P1:
+        if (mod_[t] == tape::MOD_STUTTER) {
+          stutter_div_[t] = constrain(stutter_div_[t] + delta, 1, (int)tape::kStutterMaxShift);
+          if (stutter_pos_[t] >= (1 << stutter_div_[t])) stutter_pos_[t] = (1 << stutter_div_[t]) - 1;
+          Post(tape::CMD_STUTTER_DIV, t, stutter_div_[t]);
+          Post(tape::CMD_STUTTER_POS, t, stutter_pos_[t]);
+        } else {
+          mod_amt_[t] = constrain(mod_amt_[t] + delta * 5, 0, 100);
+          Post(tape::CMD_MOD_AMOUNT, t, mod_amt_[t] * 10);
+        }
         break;
+      case TI_P2:  // stutter position: auto, 1 .. N
+        stutter_pos_[t] = constrain(stutter_pos_[t] + delta, -1, (1 << stutter_div_[t]) - 1);
+        Post(tape::CMD_STUTTER_POS, t, stutter_pos_[t]);
+        break;
+    }
+  }
+
+  // ---- CV page
+  static void CvDestName(int d, char *buf, size_t n) {
+    static const char *const fx[tape::FX_COUNT] = {
+      "Wow", "Flutter", "Drive", "Tone", "Hiss", "Dropouts", "Feedback", "Gen loss", "Bits", "Rate"
+    };
+    if (d == CVD_OFF) snprintf(buf, n, "-");
+    else if (d == CVD_SPEED) snprintf(buf, n, "Speed");
+    else if (d < CVD_LEVEL) snprintf(buf, n, "%s", fx[d - CVD_FX]);
+    else if (d < CVD_TSPEED) snprintf(buf, n, "Level %c", "ABXY"[d - CVD_LEVEL]);
+    else if (d < CVD_STUTTER) snprintf(buf, n, "Speed %c", "ABXY"[d - CVD_TSPEED]);
+    else if (d < CVD_CHANCE) snprintf(buf, n, "Stutter %c", "ABXY"[d - CVD_STUTTER]);
+    else snprintf(buf, n, "Chance %c", "ABXY"[d - CVD_CHANCE]);
+  }
+
+  void DrawCvPage() const {
+    char buf[16];
+    for (int row = 0; row < 5; ++row) {
+      const int i = cv_scroll_ + row;
+      if (i >= kCvIns) break;
+      const int y = 13 + row * 10;
+      graphics.setPrintPos(2, y);
+      graphics.print("CV");
+      graphics.print(i + 1);
+      CvDestName(cv_map_[i], buf, sizeof(buf));
+      graphics.setPrintPos(26, y);
+      graphics.print(buf);
+      // live input, -5..+5 V around a centre tick
+      const int v = constrain((int)lroundf(cv_volts_[i] * 2.0f), -10, 10);
+      graphics.drawVLine(116, y, 7);
+      if (v > 0) graphics.drawRect(117, y + 2, v, 3);
+      if (v < 0) graphics.drawRect(116 + v, y + 2, -v, 3);
+      if (i == cv_cursor_) graphics.invertRect(0, y - 1, 104, 9);
+    }
+    if (cv_scroll_ + 5 < kCvIns) {
+      graphics.drawLine(122, 60, 125, 63);
+      graphics.drawLine(125, 63, 128, 60);
     }
   }
 
   void DrawFxPage() const {
     static const char *const labels[tape::FX_COUNT] = {
-      "Wow", "Flutter", "Drive", "Tone", "Hiss", "Dropouts", "Feedback", "Gen loss"
+      "Wow", "Flutter", "Drive", "Tone", "Hiss", "Dropouts", "Feedback", "Gen loss",
+      "Bits", "Rate"
     };
     constexpr int kRows = 5;
     for (int row = 0; row < kRows; ++row) {
@@ -415,25 +562,42 @@ public:
 
   static int Semitones(float mag) { return (int)lroundf(12.0f * log2f(mag > 0.001f ? mag : 0.001f)); }
 
-  void TurnSpeed(int delta) {
+  // step a speed by the encoder, in the chosen speed-knob mode
+  float StepSpeed(float mag, int delta) const {
     switch (speed_mode_) {
       case SPEED_VARI:
-        speed_mag_ = constrain(lroundf(speed_mag_ * 100.0f) + delta, 0, (int)(kMaxSpeed * 100)) / 100.0f;
-        break;
+        return constrain(lroundf(mag * 100.0f) + delta, 0, (int)(kMaxSpeed * 100)) / 100.0f;
       case SPEED_SEMI: {
-        const int n = constrain(Semitones(speed_mag_) + delta, -24, 12);
-        speed_mag_ = exp2f(n / 12.0f);
-        break;
+        const int n = constrain(Semitones(mag) + delta, -24, 12);
+        return exp2f(n / 12.0f);
       }
-      case SPEED_RATIO: {
+      case SPEED_RATIO: default: {
         int best = 0;  // nearest ratio, then step
         for (int i = 1; i < kNumRatios; ++i)
-          if (fabsf(kRatios[i] - speed_mag_) < fabsf(kRatios[best] - speed_mag_)) best = i;
-        speed_mag_ = kRatios[constrain(best + delta, 0, kNumRatios - 1)];
-        break;
+          if (fabsf(kRatios[i] - mag) < fabsf(kRatios[best] - mag)) best = i;
+        return kRatios[constrain(best + delta, 0, kNumRatios - 1)];
       }
     }
+  }
+
+  void TurnSpeed(int delta) {
+    speed_mag_ = StepSpeed(speed_mag_, delta);
     PushSpeed();
+  }
+
+  void PushTrackSpeed(int k) {
+    const float v = track_rev_[k] ? -track_speed_[k] : track_speed_[k];
+    Post(tape::CMD_TRACK_SPEED, k, (int32_t)lroundf(v * 1000.0f));
+  }
+
+  // "x0.50" or "+7st", for speeds on screen
+  void FormatSpeed(char *buf, size_t n, float mag) const {
+    if (speed_mode_ == SPEED_SEMI && mag > 0.0f) {
+      snprintf(buf, n, "%+dst", Semitones(mag));
+    } else {
+      const int c = (int)lroundf(mag * 100.0f);
+      snprintf(buf, n, "x%d.%02d", c / 100, c % 100);
+    }
   }
 
   // speed readout between the reels, e.g. "x0.50", "<1.00", "+7st"
@@ -453,8 +617,8 @@ public:
   }
 
   // ---- CV, in the core ISR
-  //  in 1: tape speed, 1 V/octave   in 2-4: + wow / tone / drive (5 V = full)
-  //  in 5-8: track A-D level, +/-20% per volt
+  //  inputs: each assignable on the CV page (default: 1 speed V/oct,
+  //  2-4 wow / tone / drive, 5-8 track levels)
   //  out 1-4: track A-D envelope, 0-5 V   out 5-8: loop ramp 0-5 V or trigger
   static constexpr int32_t kVolt = 1536;  // pitch units per volt
   uint32_t trig_until_[kTracks] = {0, 0, 0, 0};
@@ -467,15 +631,20 @@ public:
 
   void ProcessCv(OC::IOFrame *io) {
     const auto &pv = io->cv.pitch_values;
-    const float v1 = Volts(pv[0], 0.03f);
-    int32_t fx[tape::FX_COUNT] = {};
-    fx[tape::FX_WOW] = (int32_t)(Volts(pv[1], 0.05f) * 200.0f);
-    fx[tape::FX_TONE] = (int32_t)(Volts(pv[2], 0.05f) * 200.0f);
-    fx[tape::FX_DRIVE] = (int32_t)(Volts(pv[3], 0.05f) * 200.0f);
-    int32_t lv[kTracks];
-    for (int k = 0; k < kTracks; ++k)
-      lv[k] = (int32_t)(Volts(pv[4 + k], 0.05f) * 0.2f * tape::kUnity);
-    deck_->SetCv(v1 == 0.0f ? 1.0f : exp2f(v1), fx, lv);
+    tape::Mods m;
+    for (int i = 0; i < kCvIns; ++i) {
+      const float v = Volts(pv[i], 0.03f);
+      cv_volts_[i] = v;
+      const int d = cv_map_[i];
+      if (d == CVD_OFF || v == 0.0f) continue;
+      if (d == CVD_SPEED) m.speed_mul *= exp2f(v);                       // 1 V/oct
+      else if (d < CVD_LEVEL) m.fx_add[d - CVD_FX] += (int32_t)(v * 200.0f);  // 5 V = full
+      else if (d < CVD_TSPEED) m.level_add[d - CVD_LEVEL] += (int32_t)(v * 0.2f * tape::kUnity);
+      else if (d < CVD_STUTTER) m.track_speed_mul[d - CVD_TSPEED] *= exp2f(v);
+      else if (d < CVD_CHANCE) m.stutter_pos_add[d - CVD_STUTTER] += v * 0.2f;  // 5 V = whole loop
+      else m.chance_add[d - CVD_CHANCE] += (int32_t)(v * 0.2f * tape::kUnity);
+    }
+    deck_->SetCv(m);
 
     const tape::TapeEngine &e = deck_->engine();
     const uint32_t tick = io->tick;
@@ -533,7 +702,7 @@ public:
   void DrawSettings() const {
     static const char *const labels[SET_COUNT] = {
       "Quantize", "Beats/bar", "Clock in", "MIDI start", "Monitor in",
-      "Speed knob", "Motor", "Outs 5-8"
+      "Speed knob", "Motor", "Outs 5-8", "Loop length", "Trig timing"
     };
     static const char *const sources[SRC_COUNT] = {"any", "DIN", "USB dev", "USB host"};
     static const char *const speed_modes[SPEED_MODE_COUNT] = {"smooth", "semitone", "ratios"};
@@ -555,6 +724,8 @@ public:
         case SET_SPEED_MODE: graphics.print(speed_modes[speed_mode_]); break;
         case SET_MOTOR: graphics.print(motors[motor_]); break;
         case SET_OUTS: graphics.print(outs_trig_ ? "loop trig" : "loop ramp"); break;
+        case SET_LENGTH: graphics.print(fit_length_ ? "fit 1st" : "own"); break;
+        case SET_TRIG: graphics.print(trig_quantize_ ? "quantized" : "immediate"); break;
       }
       if (i == set_cursor_) graphics.invertRect(0, y - 1, 128, 9);
     }
@@ -595,6 +766,14 @@ public:
         break;
       case SET_OUTS:
         outs_trig_ = delta > 0;
+        break;
+      case SET_LENGTH:
+        fit_length_ = delta > 0;
+        Post(tape::CMD_FIT_LENGTH, 0, fit_length_);
+        break;
+      case SET_TRIG:
+        trig_quantize_ = delta > 0;
+        Post(tape::CMD_TRIG_QUANTIZE, 0, trig_quantize_);
         break;
     }
   }
@@ -687,6 +866,8 @@ public:
       graphics.print("TAPE FX");
     } else if (page_ == PAGE_TAPES) {
       graphics.print("TAPES");
+    } else if (page_ == PAGE_CV) {
+      graphics.print("CV IN");
     } else if (page_ == PAGE_SETTINGS) {
       graphics.print("SETTINGS");
     } else if (!deck_) {
@@ -730,7 +911,7 @@ public:
       case tape::TRACK_EMPTY: return '.';
       case tape::TRACK_RECORDING: return blink ? 'R' : ' ';
       case tape::TRACK_CLOSING: return 'r';
-      case tape::TRACK_PLAYING: return muted ? '-' : '>';
+      case tape::TRACK_PLAYING: return muted ? '-' : (tr.speed_eff < 0 ? '<' : '>');
       case tape::TRACK_OVERDUBBING: return blink ? 'O' : ' ';
     }
     return '?';
@@ -897,6 +1078,7 @@ void AppTape::DrawMenu() const {
   else if (page_ == PAGE_TRACK) DrawTrackPage();
   else if (page_ == PAGE_FX) DrawFxPage();
   else if (page_ == PAGE_TAPES) DrawTapesPage();
+  else if (page_ == PAGE_CV) DrawCvPage();
   else if (page_ == PAGE_SETTINGS) DrawSettings();
   else DrawSystem();
 }
@@ -978,8 +1160,17 @@ FLASHMEM void AppTape::HandleButtonEvent(const UI::Event &event) {
       break;
 
     case OC::CONTROL_BUTTON_R:
-      if (event.type == UI::EVENT_BUTTON_PRESS)
+      if (event.type == UI::EVENT_BUTTON_PRESS) {
         page_ = static_cast<Page>((page_ + 1) % PAGE_COUNT);
+      } else if (event.type == UI::EVENT_BUTTON_LONG_PRESS) {
+        // hold: straight back to the deck, or from the deck back to where you were
+        if (page_ != PAGE_DECK) {
+          last_page_ = page_;
+          page_ = PAGE_DECK;
+        } else {
+          page_ = last_page_;
+        }
+      }
       break;
 
     default: break;
@@ -988,10 +1179,26 @@ FLASHMEM void AppTape::HandleButtonEvent(const UI::Event &event) {
 
 FLASHMEM void AppTape::HandleEncoderEvent(const UI::Event &event) {
   if (page_ == PAGE_TRACK) {
-    if (event.control == OC::CONTROL_ENCODER_L)
-      track_cursor_ = constrain(track_cursor_ + event.value, 0, (int)TI_COUNT - 1);
-    else
+    if (event.control == OC::CONTROL_ENCODER_L) {
+      track_cursor_ = constrain(track_cursor_ + event.value, 0, TrackItems() - 1);
+      if (track_cursor_ < track_scroll_) track_scroll_ = track_cursor_;
+      if (track_cursor_ >= track_scroll_ + 5) track_scroll_ = track_cursor_ - 4;
+    } else {
       EditTrack(event.value);
+      if (track_cursor_ >= TrackItems()) track_cursor_ = TrackItems() - 1;
+      if (track_scroll_ > 0 && track_scroll_ + 5 > TrackItems()) track_scroll_ = max(0, TrackItems() - 5);
+    }
+    return;
+  }
+  if (page_ == PAGE_CV) {
+    if (event.control == OC::CONTROL_ENCODER_L) {
+      cv_cursor_ = constrain(cv_cursor_ + event.value, 0, kCvIns - 1);
+      if (cv_cursor_ < cv_scroll_) cv_scroll_ = cv_cursor_;
+      if (cv_cursor_ >= cv_scroll_ + 5) cv_scroll_ = cv_cursor_ - 4;
+    } else {
+      cv_map_[cv_cursor_] = constrain(cv_map_[cv_cursor_] + event.value, 0, (int)CVD_COUNT - 1);
+      MarkDirty();
+    }
     return;
   }
   if (page_ == PAGE_FX) {
