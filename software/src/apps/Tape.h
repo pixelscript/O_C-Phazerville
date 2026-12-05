@@ -61,7 +61,7 @@ public:
   // ---- track page: per-track level, speed and modifier
   // rows: Level, Speed, Reverse, Modifier, then Chance (scramble) or
   // Window + Position (stutter)
-  enum TrackItem : uint8_t { TI_LEVEL, TI_SPEED, TI_REVERSE, TI_MOD, TI_P1, TI_P2 };
+  enum TrackItem : uint8_t { TI_LEVEL, TI_MUTE, TI_SPEED, TI_REVERSE, TI_MOD, TI_P1, TI_P2 };
   int mod_[4] = {0, 0, 0, 0};
   int mod_amt_[4] = {50, 50, 50, 50};  // scramble chance, percent
   int stutter_div_[4] = {4, 4, 4, 4};  // 1..6 = 1/2 .. 1/64
@@ -83,7 +83,8 @@ public:
     CVD_TSPEED = CVD_LEVEL + 4,
     CVD_STUTTER = CVD_TSPEED + 4,
     CVD_CHANCE = CVD_STUTTER + 4,
-    CVD_COUNT = CVD_CHANCE + 4
+    CVD_MUTE = CVD_CHANCE + 4,       // gates, see Mute CV in Settings
+    CVD_COUNT = CVD_MUTE + 4
   };
   static constexpr int kCvIns = 8;
   // Every value that can be modulated has its own CV box, as in Phazerville:
@@ -104,7 +105,7 @@ public:
   enum Setting : uint8_t {
     SET_QUANTIZE, SET_BEATS, SET_CLOCK_SRC, SET_FOLLOW, SET_MONITOR,
     SET_SPEED_MODE, SET_MOTOR, SET_OUTS, SET_LENGTH, SET_TRIG,
-    SET_RESET_IN, SET_RESET_TO, SET_RESTART, SET_COUNT
+    SET_RESET_IN, SET_RESET_TO, SET_RESTART, SET_REVERSE, SET_MUTE_CV, SET_COUNT
   };
   // getting back in line: a CV input that resets every loop, what a reset
   // does, and an automatic reset every N bars of MIDI clock
@@ -115,6 +116,10 @@ public:
   static constexpr int kRestartOptions = 5;
   bool reset_high_ = false;    // reset input above threshold (core ISR)
   volatile bool reset_fired_ = false;
+  bool rev_in_time_ = true;    // reverse keeps the loops in time (else the tape runs backwards)
+  bool mute_toggle_ = false;   // Mute CV: gate (held) or toggle (each trigger)
+  bool mute_gate_[4] = {false, false, false, false};
+  uint32_t mute_flips_ = 0;    // toggle requests from the core ISR
   bool fit_length_ = false;    // free loops rounded to the first loop (else own length)
   bool trig_quantize_ = false; // TR1-4 wait for the grid (else immediate)
   bool outs_trig_ = false;     // CV outs 5-8: loop ramps (false) or loop-start triggers
@@ -218,6 +223,7 @@ public:
     Post(tape::CMD_TRIG_QUANTIZE, 0, trig_quantize_);
     Post(tape::CMD_RESET_MODE, 0, reset_as_played_);
     Post(tape::CMD_RESTART_BARS, 0, kRestartBars[restart_]);
+    Post(tape::CMD_REVERSE_MODE, 0, rev_in_time_);
     PushMotor();
     PushSpeed();
     for (int i = 0; i < tape::FX_COUNT; ++i) Post(tape::CMD_FX, i, fx_[i] * 10);
@@ -249,6 +255,7 @@ public:
     f.printf("speedmode %d\nmotor %d\nouts %d\n", speed_mode_, motor_, outs_trig_ ? 1 : 0);
     f.printf("fitlength %d\ntrigq %d\n", fit_length_ ? 1 : 0, trig_quantize_ ? 1 : 0);
     f.printf("resetin %d\nresetto %d\nrestart %d\n", reset_in_, reset_as_played_ ? 1 : 0, restart_);
+    f.printf("reverse %d\nmutecv %d\n", rev_in_time_ ? 1 : 0, mute_toggle_ ? 1 : 0);
     f.print("cv");
     for (int d = 0; d < CVD_COUNT; ++d) f.printf(" %d %d", cv_[d].src, cv_[d].amt);
     f.print("\ntracks2");
@@ -283,6 +290,8 @@ public:
       else if (sscanf(line, "resetin %d", &v) == 1) reset_in_ = constrain(v, 0, kCvIns);
       else if (sscanf(line, "resetto %d", &v) == 1) reset_as_played_ = v != 0;
       else if (sscanf(line, "restart %d", &v) == 1) restart_ = constrain(v, 0, kRestartOptions - 1);
+      else if (sscanf(line, "reverse %d", &v) == 1) rev_in_time_ = v != 0;
+      else if (sscanf(line, "mutecv %d", &v) == 1) mute_toggle_ = v != 0;
       else if (sscanf(line, "quantize %d", &v) == 1) quantize_ = constrain(v, 0, (int)tape::Q_COUNT - 1);
       else if (sscanf(line, "beats %d", &v) == 1) beats_ = constrain(v, 1, 16);
       else if (sscanf(line, "clock %d", &v) == 1) clock_src_ = constrain(v, 0, (int)SRC_COUNT - 1);
@@ -428,13 +437,14 @@ public:
     files_.Ack();
   }
 
-  int TrackItems() const { return mod_[selected_] == tape::MOD_STUTTER ? 6 : mod_[selected_] ? 5 : 4; }
+  int TrackItems() const { return mod_[selected_] == tape::MOD_STUTTER ? 7 : mod_[selected_] ? 6 : 5; }
 
   // CV destination of a track-page row (selected track), or -1
   int TrackRowDest(int row) const {
     const int t = selected_;
     switch (row) {
       case TI_LEVEL: return CVD_LEVEL + t;
+      case TI_MUTE: return CVD_MUTE + t;
       case TI_SPEED: return CVD_TSPEED + t;
       case TI_P1: return mod_[t] == tape::MOD_STUTTER ? -1 : CVD_CHANCE + t;
       case TI_P2: return CVD_STUTTER + t;
@@ -540,6 +550,10 @@ public:
       const int dest = TrackRowDest(i);
       switch (i) {
         case TI_LEVEL: DrawModRow(r, "Level", nullptr, level_[t], dest, sel); break;
+        case TI_MUTE:
+          // what you hear right now (a CV gate can override the button)
+          DrawModRow(r, "Mute", (deck_ && deck_->engine().muted_now(t)) ? "muted" : "off", -1, dest, sel);
+          break;
         case TI_SPEED:
           FormatSpeed(buf, sizeof(buf), track_speed_[t]);
           DrawModRow(r, "Speed", buf, -1, dest, sel);
@@ -572,6 +586,10 @@ public:
       return;
     }
     switch (track_row_) {
+      case TI_MUTE:
+        muted_[t] = delta > 0;
+        Post(tape::CMD_MUTE, t, muted_[t]);
+        break;
       case TI_LEVEL:
         level_[t] = constrain(level_[t] + delta * 5, 0, 100);
         Post(tape::CMD_LEVEL, t, level_[t] * tape::kUnity / 100);
@@ -617,7 +635,8 @@ public:
     else if (d < CVD_TSPEED) snprintf(buf, n, "Level %c", "ABXY"[d - CVD_LEVEL]);
     else if (d < CVD_STUTTER) snprintf(buf, n, "Speed %c", "ABXY"[d - CVD_TSPEED]);
     else if (d < CVD_CHANCE) snprintf(buf, n, "Stutter %c", "ABXY"[d - CVD_STUTTER]);
-    else snprintf(buf, n, "Chance %c", "ABXY"[d - CVD_CHANCE]);
+    else if (d < CVD_MUTE) snprintf(buf, n, "Chance %c", "ABXY"[d - CVD_CHANCE]);
+    else snprintf(buf, n, "Mute %c", "ABXY"[d - CVD_MUTE]);
   }
 
   // Read-only overview: what's coming in on each input and what it drives.
@@ -768,7 +787,7 @@ public:
       volts[i] = Volts(pv[i], 0.03f);
       cv_volts_[i] = volts[i];
     }
-    for (int d = CVD_SPEED; d < CVD_COUNT; ++d) {
+    for (int d = CVD_SPEED; d < CVD_MUTE; ++d) {
       const CvAssign a = cv_[d];
       if (!a.src) continue;
       const float v = volts[a.src - 1] * a.amt * 0.01f;
@@ -779,6 +798,24 @@ public:
       else if (d < CVD_STUTTER) m.track_speed_mul[d - CVD_TSPEED] *= exp2f(v);
       else if (d < CVD_CHANCE) m.stutter_pos_add[d - CVD_STUTTER] += v * 0.2f;  // 5 V = whole loop
       else m.chance_add[d - CVD_CHANCE] += (int32_t)(v * 0.2f * tape::kUnity);
+    }
+    // mutes: gates (above 1 V, back below 0.5 V); a negative amount flips them
+    for (int k = 0; k < kTracks; ++k) {
+      const CvAssign a = cv_[CVD_MUTE + k];
+      if (!a.src) {
+        mute_gate_[k] = false;
+        continue;
+      }
+      float v = pv[a.src - 1] * (1.0f / kVolt);
+      const bool was = mute_gate_[k];
+      if (!was && v > 1.0f) mute_gate_[k] = true;
+      else if (was && v < 0.5f) mute_gate_[k] = false;
+      if (mute_toggle_) {
+        // each rising edge flips the track's mute (picked up in Loop)
+        if (mute_gate_[k] && !was) __atomic_fetch_or(&mute_flips_, 1u << k, __ATOMIC_RELAXED);
+      } else if (mute_gate_[k]) {
+        m.mute[k] = a.amt >= 0 ? 1 : -1;  // held: mute (or, inverted, unmute)
+      }
     }
     deck_->SetCv(m);
 
@@ -851,7 +888,7 @@ public:
     static const char *const labels[SET_COUNT] = {
       "Quantize", "Beats/bar", "Clock in", "MIDI start", "Monitor in",
       "Speed knob", "Motor", "Outs 5-8", "Loop length", "Trig timing",
-      "Reset in", "Reset to", "Restart"
+      "Reset in", "Reset to", "Restart", "Reverse", "Mute CV"
     };
     static const char *const sources[SRC_COUNT] = {"any", "DIN", "USB dev", "USB host"};
     static const char *const speed_modes[SPEED_MODE_COUNT] = {"smooth", "semitone", "ratios"};
@@ -884,6 +921,8 @@ public:
           if (restart_) { graphics.print(kRestartBars[restart_]); graphics.print(restart_ == 1 ? " bar" : " bars"); }
           else graphics.print("off");
           break;
+        case SET_REVERSE: graphics.print(rev_in_time_ ? "in time" : "free"); break;
+        case SET_MUTE_CV: graphics.print(mute_toggle_ ? "toggle" : "gate"); break;
       }
       if (i == set_cursor_) graphics.invertRect(0, y - 1, 128, 9);
     }
@@ -944,6 +983,13 @@ public:
         restart_ = constrain(restart_ + delta, 0, kRestartOptions - 1);
         Post(tape::CMD_RESTART_BARS, 0, kRestartBars[restart_]);
         break;
+      case SET_REVERSE:
+        rev_in_time_ = delta > 0 ? false : true;  // right: free, left: in time
+        Post(tape::CMD_REVERSE_MODE, 0, rev_in_time_);
+        break;
+      case SET_MUTE_CV:
+        mute_toggle_ = delta > 0;
+        break;
     }
   }
 
@@ -965,7 +1011,7 @@ public:
     if (dt > 0.05f) dt = 0.05f;
 
     // the reels turn with the engine's motor (it already has the inertia)
-    motor_speed_ = deck_ ? deck_->engine().speed() : 0.0f;
+    motor_speed_ = deck_ ? deck_->engine().playback_speed() : 0.0f;
 
     // how far through the tape we are
     if (deck_) {
@@ -1132,7 +1178,7 @@ public:
       graphics.setPrintPos(x + 1, 55);
       graphics.print((char)("ABXY"[t]));
       const tape::Track *tr = Trk(t);
-      graphics.print(tr ? StateGlyph(*tr, muted_[t], blink) : '.');
+      graphics.print(tr ? StateGlyph(*tr, deck_->engine().muted_now(t), blink) : '.');
       graphics.drawFrame(x + 14, 56, 16, 6);
       if (tr) {
         uint32_t num = 0, den = 1;
@@ -1275,6 +1321,13 @@ void AppTape::Loop() {
     if (settings_dirty_ && !files_.busy() && millis() - settings_changed_ > 3000) SaveSettings();
   }
 
+  if (const uint32_t flips = __atomic_exchange_n(&mute_flips_, 0u, __ATOMIC_RELAXED)) {
+    for (int k = 0; k < kTracks; ++k) {
+      if (!(flips & (1u << k))) continue;
+      muted_[k] = !muted_[k];
+      Post(tape::CMD_MUTE, k, muted_[k]);
+    }
+  }
   if (reset_fired_) {
     reset_fired_ = false;
     Toast("RESET");

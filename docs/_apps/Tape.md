@@ -48,7 +48,7 @@ settings and tapes live on the SD card under `/TAPE/`.
 | **Z** (hold, release) | **Undo** the last overdub, new loop or clear. Again to **redo**. |
 | **Z** held + **A/B/X/Y** | **Clear** that track (undo brings it back). |
 | **Left encoder** | Tape speed. |
-| **Left push** | Reverse (the motor runs down through zero and back up). |
+| **Left push** | Reverse. By default it **stays in time**: push again and you're back where the loop would have been (see Reverse). |
 | **Left hold** | Tape stop / start. |
 | **Z** held + **left push** | Speed back to 1×, forwards. |
 | **Right encoder** | Level of the selected track. |
@@ -132,11 +132,34 @@ the left encoder still bends all of them together.
 - Clock-synced loops drift while you're off 1×, and snap back in time (with
   a short crossfade) when you return to exactly 1×.
 
+### Reverse
+
+By default reverse **stays in time** (Settings › Reverse: *in time*). The
+tape keeps running forward underneath and only the playback head turns round:
+you hear the loop backwards from the moment you pushed, and when you go
+forward again the head glides back up to speed and drops (crossfaded) onto
+where the loop would have been, in time with everything else. Clock sync,
+quantise and the CV outs all carry on as normal while you're reversed. The
+turn-round glides at the **Motor** setting's pace (*instant* flips straight
+away).
+
+Overdubs made while reversed go where you hear them, so they play backwards
+when you go forward again, as on tape.
+
+A track's own **Reverse** (Track page) works the same way.
+
+*Free* reverse is the old behaviour: the whole tape runs backwards, and the
+loops drift away from their timing.
+
 ### Track page
 
 For the selected track (pick it with A/B/X/Y):
 
 - **Level**
+- **Mute**: shows what you hear right now; turn to mute / unmute. Give it a
+  CV box to mute from a gate (Settings › Mute CV): *gate* mutes while the CV
+  is high (with a negative amount, high *un*mutes), *toggle* flips the mute
+  on each trigger.
 - **Speed**: this track's own speed (in the Speed knob's steps), times the
   global motor. Recording on this track follows it too.
 - **Reverse**
@@ -217,6 +240,7 @@ What a CV does at 100%:
 | **Speed** (Track) | That track's speed, 1 V/octave. |
 | **Position** (Track, Stutter) | Scrubs through the sections: 5 V moves through the whole loop. |
 | **Chance** (Track, Scramble) | 5 V = 100%. |
+| **Mute** (Track) | A gate: high above 1 V, low below 0.5 V (Settings › Mute CV). |
 
 The **CV** page is an overview: each input's voltage, and what it's driving
 (the first value, plus how many more).
@@ -243,6 +267,8 @@ The **CV** page is an overview: each input's voltage, and what it's driving
 | **Reset in** | off / CV1-8: a rising edge (above 1 V) resets every loop |
 | **Reset to** | top / as played (see Reset) |
 | **Restart** | off / 1 / 2 / 4 / 8 bars: with MIDI clock, reset every loop on that bar line |
+| **Reverse** | in time (the loops stay in time) / free (the tape runs backwards) |
+| **Mute CV** | gate (muted while high) / toggle (each trigger flips the mute) |
 
 ### Reset: back in line with your other gear
 

@@ -21,6 +21,13 @@
 //    and, with quantise on, actions wait for the master loop to come round.
 // Trigger inputs act immediately unless trigger quantise is on.
 //
+// Reverse, by default, stays in time: the tape itself keeps moving forward
+// underneath and only the playback head runs backwards (gliding through zero
+// with the motor), so going forward again lands back where the loop would have
+// been. Overdubs made while reversed are written where you hear them. In
+// "free" reverse mode the whole tape runs backwards instead, as on a real
+// machine, and the loops drift.
+//
 // Reset brings everything back in line after varispeed has pulled loops
 // apart: every playing loop jumps (crossfaded) either to its own start, or to
 // where it would be "as played" relative to the first loop recorded. It fires
@@ -123,6 +130,7 @@ struct Mods {
   float track_speed_mul[kTracks] = {1.0f, 1.0f, 1.0f, 1.0f};
   float stutter_pos_add[kTracks] = {};    // added to stutter position, in whole windows
   int32_t chance_add[kTracks] = {};       // added to scramble chance (Q15)
+  int8_t mute[kTracks] = {};              // from a CV gate: 1 = mute, -1 = unmute, 0 = leave
 };
 
 struct Track {
@@ -176,6 +184,11 @@ struct Track {
   // own speed, multiplied with the global motor (sign = direction)
   float speed = 1.0f;            // set on the track page
   float speed_eff = 1.0f;        // x CV
+
+  // in-time reverse: playback head direction (glides -1..1) and how far the
+  // playback head has moved away from the tape position
+  float dir = 1.0f;
+  int64_t rev_off = 0;
 
   // overdub: generation-loss filter state
   int32_t lp[2] = {0, 0};
@@ -277,6 +290,7 @@ enum CommandType : uint8_t {
   CMD_RESET_LOOPS,  // jump every playing loop back (see reset mode)
   CMD_RESET_MODE,   // arg: RESET_TO_TOP / RESET_AS_PLAYED
   CMD_RESTART_BARS, // arg: 0 = off, else reset every this many bars of MIDI clock
+  CMD_REVERSE_MODE, // arg: 1 = reverse stays in time (default), 0 = free (tape runs backwards)
 };
 
 enum ResetMode : uint8_t { RESET_TO_TOP, RESET_AS_PLAYED };
@@ -371,6 +385,14 @@ public:
         break;
       }
       case CMD_RESET_LOOPS: ResetLoops(0); break;
+      case CMD_REVERSE_MODE:
+        rev_locked_ = c.arg != 0;
+        for (int i = 0; i < kTracks; ++i) {
+          tracks_[i].rev_off = 0;
+          tracks_[i].dir = 1.0f;
+        }
+        dir_ = 1.0f;
+        break;
       case CMD_RESET_MODE: reset_mode_ = c.arg ? RESET_AS_PLAYED : RESET_TO_TOP; break;
       case CMD_RESTART_BARS:
         restart_bars_ = c.arg < 0 ? 0 : (c.arg > 64 ? 64 : c.arg);
@@ -419,6 +441,7 @@ public:
         tr.rp_valid = false;
         tr.anchor = -1;
         tr.last_slice = -1;
+        tr.rev_off = 0;
         tr.rec_start = now_;  // loaded together: "as played" = all at the top
         if (!master_length_) master_length_ = tr.length;
         break;
@@ -442,6 +465,7 @@ public:
       }
     }
     for (int k = 0; k < kTracks; ++k) {
+      mute_force_[k] = m.mute[k];
       level_mod_[k] = m.level_add[k];
       chance_mod_[k] = m.chance_add[k];
       Track &tr = tracks_[k];
@@ -560,7 +584,7 @@ public:
             DoAction(k, 0, -1);
           } else {
             const uint32_t m = ref.pos % master_length_;
-            const bool wrapped = speed_ * ref.speed_eff >= 0 ? m < tr.wrap_last : m > tr.wrap_last;
+            const bool wrapped = (rev_locked_ || speed_ * ref.speed_eff >= 0) ? m < tr.wrap_last : m > tr.wrap_last;
             tr.wrap_last = m;
             if (wrapped) {
               tr.armed = false;
@@ -573,6 +597,13 @@ public:
       // the motor: glide toward the set speed (or to a stop)
       float target = running_ ? speed_set_ * speed_mul_ : 0.0f;
       target = target > kMaxSpeed ? kMaxSpeed : (target < -kMaxSpeed ? -kMaxSpeed : target);
+      if (rev_locked_) {
+        // in time: the tape always runs forward; the direction only turns
+        // the playback head round (gliding with the motor)
+        const float dir_target = speed_set_ < 0 ? -1.0f : 1.0f;
+        dir_ = Glide(dir_, dir_target);
+        target = target < 0 ? -target : target;
+      }
       if (motor_slew_ <= 0.0f) {
         speed_ = target;
       } else if (speed_ < target) {
@@ -624,6 +655,12 @@ public:
   int64_t now() const { return now_; }
   bool running() const { return running_; }
   float speed() const { return speed_; }         // actual motor speed
+  // how fast and which way the playback heads are moving (for the reels)
+  float playback_speed() const { return rev_locked_ ? speed_ * dir_ : speed_; }
+  bool reverse_locked() const { return rev_locked_; }
+  bool muted_now(int k) const {
+    return mute_force_[k] > 0 ? true : mute_force_[k] < 0 ? false : tracks_[k].muted;
+  }
   float speed_set() const { return speed_set_; } // where it's heading
   bool monitor() const { return monitor_; }
   int32_t input_peak() const { return input_peak_; }
@@ -696,6 +733,17 @@ private:
   }
   bool locked_ = false;                                      // loading from SD
   bool fit_length_ = false;      // round free loops to multiples of the first
+  bool rev_locked_ = true;       // reverse stays in time (see top of file)
+  float dir_ = 1.0f;             // global playback direction, glides -1..1
+  int8_t mute_force_[kTracks] = {};  // from CV gates
+
+  // follow a direction change at the motor's pace
+  float Glide(float v, float target) const {
+    if (motor_slew_ <= 0.0f) return target;
+    if (v < target) return (target - v > motor_slew_) ? v + motor_slew_ : target;
+    if (v > target) return (v - target > motor_slew_) ? v - motor_slew_ : target;
+    return v;
+  }
   ResetMode reset_mode_ = RESET_TO_TOP;
   int32_t restart_bars_ = 0;     // reset every N bars of clock (0 = off)
   bool restart_valid_ = false;
@@ -718,6 +766,7 @@ private:
       int64_t p = (base + (int64_t)elapsed) % (int64_t)tr.length;
       if (p < 0) p += tr.length;
       JumpTo(tr, (uint32_t)p);
+      tr.rev_off = 0;  // a reversed loop carries on backwards from its new place
       if (tr.synced && clock_.locked) {
         // tell the clock follower this is where the loop now belongs
         const int64_t raw = (int64_t)llround((clock_.TickPos(now_) - tr.start_tick) * clock_.period);
@@ -924,6 +973,8 @@ private:
   // track's modifier and the wow; crossfades if that jumps.
   int64_t PlaybackPos(Track &tr, int64_t ph, int64_t step) {
     const int64_t len = (int64_t)tr.length << 32;
+    // `ph` is where the playback head would be without modifiers (the tape
+    // position, moved by an in-time reverse); `step` is its movement per frame
     int64_t rp = ph;
     switch (tr.mod) {
       case MOD_SCRAMBLE: {
@@ -1224,18 +1275,29 @@ private:
   void ProcessTrack(int k, int32_t il, int32_t ir, int64_t global_step, int32_t &mix_l, int32_t &mix_r) {
     Track &tr = tracks_[k];
     if (!tr.buf) return;
-    // this track's own speed rides on the global motor
-    const int64_t step = tr.speed_eff == 1.0f ? global_step
-                       : (int64_t)((double)global_step * (double)tr.speed_eff);
+    // this track's own speed rides on the global motor. In-time reverse: the
+    // tape (`step`) always runs forward; the playback head (`read_step`) runs
+    // whichever way the track's and the global direction say
+    float mul = tr.speed_eff;
+    float dir_eff = 1.0f;
+    if (rev_locked_) {
+      mul = mul < 0 ? -mul : mul;
+      tr.dir = Glide(tr.dir, tr.speed_eff < 0 ? -1.0f : 1.0f);
+      dir_eff = dir_ * tr.dir;
+    }
+    const int64_t step = mul == 1.0f ? global_step : (int64_t)((double)global_step * (double)mul);
+    const int64_t read_step = dir_eff == 1.0f ? step : (int64_t)((double)step * (double)dir_eff);
 
     tr.rec_gain = Ramp(tr.rec_gain, tr.writing() ? kUnity : 0);
     int32_t level = tr.level + level_mod_[k];
     level = level < 0 ? 0 : (level > kUnity ? kUnity : level);
-    {  // a track crawling to a stop fades out, like the whole tape does
-      const float as = tr.speed_eff < 0 ? -tr.speed_eff : tr.speed_eff;
+    {  // a playback head crawling to a stop fades out, like the whole tape does
+      float as = tr.speed_eff < 0 ? -tr.speed_eff : tr.speed_eff;
+      if (rev_locked_) as *= dir_eff < 0 ? -dir_eff : dir_eff;
       if (as < 0.05f) level = (int32_t)(level * as * 20.0f);
     }
-    tr.play_gain = Ramp(tr.play_gain, (tr.has_audio() && !tr.muted && !tr.hidden) ? level : 0);
+    const bool muted = mute_force_[k] > 0 ? true : mute_force_[k] < 0 ? false : tr.muted;
+    tr.play_gain = Ramp(tr.play_gain, (tr.has_audio() && !muted && !tr.hidden) ? level : 0);
 
     switch (tr.state) {
       case TRACK_EMPTY:
@@ -1266,7 +1328,14 @@ private:
       case TRACK_PLAYING:
       case TRACK_OVERDUBBING: {
         const int64_t ph = Ph(tr);
-        const int64_t rp = PlaybackPos(tr, ph, step);
+        // in-time reverse: the playback head drifts away from the tape while
+        // reversed, and snaps back (crossfaded) once it's going forward again
+        if (read_step == step && tr.rev_off) tr.rev_off = 0;
+        const int64_t head = tr.rev_off ? WrapPh(ph + tr.rev_off, tr.length) : ph;
+        if (read_step != step) {  // for the next frame
+          tr.rev_off = (tr.rev_off + (read_step - step)) % ((int64_t)tr.length << 32);
+        }
+        const int64_t rp = PlaybackPos(tr, head, read_step);
         int32_t old_l, old_r;
         ReadAt(k, rp, old_l, old_r);
         if (tr.xf_n > 0) {  // crossfade out of the position we jumped from
@@ -1275,7 +1344,7 @@ private:
           const int32_t n = tr.xf_n;
           old_l = (old_l * (kXfadeFrames - n) + xl * n) / kXfadeFrames;
           old_r = (old_r * (kXfadeFrames - n) + xr * n) / kXfadeFrames;
-          tr.xf_ph = WrapPh(tr.xf_ph + step, tr.length);
+          tr.xf_ph = WrapPh(tr.xf_ph + read_step, tr.length);
           --tr.xf_n;
         }
         const int32_t out_l = (old_l * tr.play_gain) >> 15, out_r = (old_r * tr.play_gain) >> 15;
@@ -1286,7 +1355,7 @@ private:
           const int32_t m = a > b ? a : b;
           if (m > tr.block_peak) tr.block_peak = m;
         }
-        if (step == kOne && !tr.frac) {
+        if (step == kOne && read_step == kOne && !tr.frac && !tr.rev_off) {
           // normal speed: exact, sample-for-sample
           if (tr.rec_gain > 0) {
             SaveForUndo(k, tr.pos);
@@ -1304,7 +1373,8 @@ private:
         } else {
           // keep writing while the record ramp fades out after an overdub
           if (tr.rec_gain > 0) {
-            WriteSweep(k, ph, step, il, ir, tr.rec_gain, true, tr.length);
+            // overdubs go where you hear them (backwards, if reversed in time)
+            WriteSweep(k, head, read_step, il, ir, tr.rec_gain, true, tr.length);
           } else {
             tr.dub_active = false;
           }
@@ -1496,6 +1566,7 @@ private:
     tr.state = TRACK_PLAYING;
     tr.rec_gain = 0;
     tr.rp_valid = false;
+    tr.rev_off = 0;
     tr.anchor = -1;
     tr.last_slice = -1;
     tr.pos = played % length;
@@ -1512,11 +1583,13 @@ private:
   // Pull synced loops back into phase with the clock if they have drifted.
   void CorrectDrift() {
     // only while the motor is settled at normal speed
-    if (!running_ || speed_ != 1.0f || speed_set_ != 1.0f || speed_mul_ != 1.0f) return;
+    const float set = rev_locked_ && speed_set_ < 0 ? -speed_set_ : speed_set_;
+    if (!running_ || speed_ != 1.0f || set != 1.0f || speed_mul_ != 1.0f) return;
     const double p = clock_.TickPos(now_);
     for (int k = 0; k < kTracks; ++k) {
       Track &tr = tracks_[k];
-      if (!tr.synced || !tr.has_audio() || !tr.length || tr.speed_eff != 1.0f) continue;
+      const float ts = rev_locked_ && tr.speed_eff < 0 ? -tr.speed_eff : tr.speed_eff;
+      if (!tr.synced || !tr.has_audio() || !tr.length || ts != 1.0f) continue;
       const double frames = (p - tr.start_tick) * clock_.period - (double)tr.sync_offset;
       int64_t expected = (int64_t)llround(frames) % (int64_t)tr.length;
       if (expected < 0) expected += tr.length;
@@ -1551,6 +1624,7 @@ private:
     tr.frac = 0;
     tr.xf_n = 0;
     tr.rp_valid = false;
+    tr.rev_off = 0;
     tr.rec_gain = 0;
     tr.play_gain = 0;
     if (!VisibleTracks()) {

@@ -479,6 +479,7 @@ static void TestHalfSpeedPlaybackInterpolates() {
 
 static void TestReversePlaysBackwards() {
   Rig r;
+  r.Do(CMD_REVERSE_MODE, 0, 0);        // free: the whole tape runs backwards
   RecordSine(r);
   r.Run(500);
   r.Do(CMD_SPEED, 0, -1000);
@@ -544,6 +545,7 @@ static void TestMotorGlidesAndStops() {
 
 static void TestFreeQuantiseInReverse() {
   Rig r(200000);
+  r.Do(CMD_REVERSE_MODE, 0, 0);
   r.Do(CMD_FIT_LENGTH, 0, 1);         // rounding to the first loop
   r.Do(CMD_QUANTIZE, 0, Q_BAR);
   r.Do(CMD_ACTION, 0); r.Run(40000, 0); r.Do(CMD_ACTION, 0);
@@ -853,6 +855,7 @@ static void TestCvScrubsTheStutterWindow() {
 
 static void TestTrackSpeedRidesOnGlobal() {
   Rig r;
+  r.Do(CMD_REVERSE_MODE, 0, 0);        // free reverse: positions run backwards
   r.Do(CMD_ACTION, 0); r.Run(2000, 0); r.Do(CMD_ACTION, 0);
   r.Do(CMD_ACTION, 1); r.Run(2000, 1); r.Do(CMD_ACTION, 1);
   r.Do(CMD_TRACK_SPEED, 1, 500);       // B at half speed
@@ -950,6 +953,100 @@ static void TestResetKeepsSyncedLoopWhereItWasPut() {
   CHECK(std::llabs((long long)r.e.track(0).pos - (long long)((p0 + 22050) % r.e.track(0).length)) <= 64);
 }
 
+// ---------- in-time reverse, CV mutes ----------
+
+static void TestReverseStaysInTime() {
+  Rig r(50000);
+  r.Do(CMD_ACTION, 0); r.Run(32000, Rig::kNoise); r.Do(CMD_ACTION, 0);  // loop index i = input at i
+  r.Run(5000);
+  const uint32_t p0 = r.e.track(0).pos;  // 5000
+  r.Do(CMD_SPEED, 0, -1000);           // reverse (instant motor)
+  r.Run(3000);
+  CHECK_EQ(r.e.track(0).pos, p0 + 3000);  // the tape kept going forward
+  int mismatches = 0;                   // ...but we heard it backwards from p0
+  for (int j = 200; j < 3000; ++j) {
+    const uint32_t idx = (p0 - j + 32000) % 32000;
+    if (r.outL[j] != Rig::Sig(idx, Rig::kNoise)) ++mismatches;
+  }
+  CHECK_EQ(mismatches, 0);
+  r.Do(CMD_SPEED, 0, 1000);            // forward again
+  r.Run(300);
+  CHECK_EQ(r.e.track(0).rev_off, 0);
+  mismatches = 0;                       // back in time: hearing the tape position
+  for (int j = 100; j < 300; ++j) {     // (after the crossfade)
+    const uint32_t idx = (p0 + 3000 + j) % 32000;
+    if (r.outL[j] != Rig::Sig(idx, Rig::kNoise)) ++mismatches;
+  }
+  CHECK_EQ(mismatches, 0);
+}
+
+static void TestReverseGlideKeepsTapeSpeed() {
+  Rig r;
+  r.Do(CMD_ACTION, 0); r.Run(2000, 0); r.Do(CMD_ACTION, 0);
+  r.Do(CMD_MOTOR, 0, 2000);            // the head takes ~1 s to turn round
+  const uint32_t p0 = r.e.track(0).pos;
+  r.Do(CMD_SPEED, 0, -1000);
+  r.Run(20000);
+  CHECK_EQ(r.e.speed(), 1.0f);         // the tape itself never slowed
+  CHECK_EQ(r.e.track(0).pos, (p0 + 20000) % 2000);
+  CHECK(r.e.playback_speed() < 0.2f);  // the head is mid-turn
+}
+
+static void TestSyncedLoopStaysLockedWhileReversed() {
+  Rig r(200000);
+  r.Do(CMD_QUANTIZE, 0, Q_BEAT);
+  r.StartClock(120.0, 40);
+  r.Run(44100);
+  r.Do(CMD_ACTION, 0); r.Run(30000, 2); r.Do(CMD_ACTION, 0); r.Run(20000);
+  r.Do(CMD_SPEED, 0, -1000);
+  r.Run(66150);                        // three beats reversed
+  r.Do(CMD_SPEED, 0, 1000);
+  r.Run(2000);
+  const double p = r.e.clock().TickPos(r.e.now());
+  long long expected = llround((p - r.e.track(0).start_tick) * r.e.clock().period) % r.e.track(0).length;
+  long long err = (long long)r.e.track(0).pos - expected;
+  if (err > 22050) err -= 44100;
+  if (err < -22050) err += 44100;
+  CHECK(std::llabs(err) <= 64);
+  CHECK_EQ(r.e.track(0).rev_off, 0);
+}
+
+static void TestOverdubWhileReversedGoesWhereYouHearIt() {
+  Rig r(50000);
+  r.Do(CMD_ACTION, 0); r.Run(32000); r.Do(CMD_ACTION, 0);   // silent loop
+  r.Run(10000);                         // tape at 10000
+  r.Do(CMD_SPEED, 0, -1000);
+  r.Do(CMD_ACTION, 0);                 // overdub DC while reversed
+  r.Run(4000, Rig::kDC);
+  r.Do(CMD_ACTION, 0);
+  r.Do(CMD_SPEED, 0, 1000);
+  r.Run(200);
+  CHECK(r.mem[2 * 8000] > 900);        // written backwards from 10000...
+  CHECK(r.mem[2 * 7000] > 900);
+  CHECK_EQ(r.mem[2 * 12000], 0);       // ...not forwards where the tape went
+}
+
+static void TestCvMuteGate() {
+  Rig r;
+  r.Do(CMD_ACTION, 0); r.Run(2000, Rig::kDC); r.Do(CMD_ACTION, 0);
+  r.Run(2000);
+  Mods m;
+  m.mute[0] = 1;                        // gate high: mute
+  r.e.SetMods(m);
+  r.Run(500);
+  CHECK_EQ(r.outL[400], 0);
+  CHECK(r.e.muted_now(0));
+  r.Do(CMD_MUTE, 0, 1);                 // muted by hand...
+  m.mute[0] = -1;                       // ...an inverted gate opens it
+  r.e.SetMods(m);
+  r.Run(500);
+  CHECK_EQ(r.outL[400], 1000);
+  m.mute[0] = 0;                        // gate low: the hand mute again
+  r.e.SetMods(m);
+  r.Run(500);
+  CHECK_EQ(r.outL[400], 0);
+}
+
 int main() {
   TestFirstLoopSetsMaster();
   TestRoundDownKeepsPhase();
@@ -1004,6 +1101,11 @@ int main() {
   TestRestartEveryBarWithClock();
   TestMidiStartRestartsFreeLoops();
   TestResetKeepsSyncedLoopWhereItWasPut();
+  TestReverseStaysInTime();
+  TestReverseGlideKeepsTapeSpeed();
+  TestSyncedLoopStaysLockedWhileReversed();
+  TestOverdubWhileReversedGoesWhereYouHearIt();
+  TestCvMuteGate();
   if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
   std::printf("tape engine: all tests passed\n");
   return 0;

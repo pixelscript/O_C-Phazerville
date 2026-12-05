@@ -245,6 +245,26 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
 // fill DMAMEM with zeroes to be safe
 extern unsigned long _heap_start;
 extern "C" FLASHMEM void startup_middle_hook(void) {
+#ifdef TAPE_FIRMWARE
+  // The tape image is never cold-booted: slot 0 jumps into it with its own
+  // audio still running (the SAI2 codec interface and its DMA). Starting our
+  // audio on top of that can begin a stereo stream on the wrong word, which
+  // swaps left and right for good, and the old DMA would keep writing into
+  // our RAM. So stop all DMA and reset SAI2 first, as a cold boot would find
+  // them. (This runs before any C++ object, and before RAM2 is cleared below.)
+  CCM_CCGR5 |= CCM_CCGR5_DMA(CCM_CCGR_ON) | CCM_CCGR5_SAI2(CCM_CCGR_ON);
+  DMA_CERQ = DMA_CERQ_CAER;  // no channel may start another transfer
+  DMA_CINT = DMA_CINT_CAIR;
+  I2S2_RCSR = 0;
+  I2S2_TCSR = 0;
+  for (uint32_t n = 0; n < 1000000u && ((I2S2_RCSR & I2S_RCSR_RE) || (I2S2_TCSR & I2S_TCSR_TE)); ++n) {
+    // RE / TE clear at the end of the current frame
+  }
+  I2S2_RCSR = I2S_RCSR_SR;  // software reset of both halves
+  I2S2_TCSR = I2S_TCSR_SR;
+  I2S2_RCSR = 0;
+  I2S2_TCSR = 0;
+#endif
   memset((void *)0x20200000, 0, (uint32_t)&_heap_start - 0x20200000u);
 }
 
