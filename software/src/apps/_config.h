@@ -16,7 +16,22 @@ static constexpr int DEFAULT_APP_INDEX = 1;
 static constexpr uint16_t DEFAULT_APP_ID = decltype(app_container)::GetAppIDAtIndex<DEFAULT_APP_INDEX>();
 }
 
-#else // !TAPE_FIRMWARE
+#elif defined(BREAKS_FIRMWARE)
+// Breaks image (multiboot slot 3): Setup/About plus the break sampler only.
+#include "SETTINGS.h"
+#include "Breaks.h"
+
+namespace OC {
+static AppContainer<void
+  , AppSettings
+  , AppBreaks
+> app_container;
+
+static constexpr int DEFAULT_APP_INDEX = 1;
+static constexpr uint16_t DEFAULT_APP_ID = decltype(app_container)::GetAppIDAtIndex<DEFAULT_APP_INDEX>();
+}
+
+#else // !TAPE_FIRMWARE && !BREAKS_FIRMWARE
 
 #ifndef NO_HEMISPHERE
 
@@ -163,4 +178,4 @@ static constexpr uint16_t DEFAULT_APP_ID = decltype(app_container)::GetAppIDAtIn
 
 }
 
-#endif // TAPE_FIRMWARE
+#endif // TAPE_FIRMWARE / BREAKS_FIRMWARE

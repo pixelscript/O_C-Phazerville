@@ -30,22 +30,28 @@ def after_build(source, target, env):
             version += item[1].strip('"')
     env.Replace(PROGNAME=f"o_C-phazerville-{version}-{git_rev}")
 
-    # slot 0: T41_audio (boot menu "A", includes the boot menu)
-    # slot 1: T41       (boot menu "B")
-    # slot 2: T41_TAPE  (boot menu "X")
-    # slot 3: unused    (boot menu "Y" = HW debug screen inside slot 0)
+    # slot 0: T41_audio  (boot menu "A", includes the boot menu)
+    # slot 1: T41        (boot menu "B")
+    # slot 2: T41_TAPE   (boot menu "X")
+    # slot 3: T41_BREAKS (boot menu "Y"; X+Y = the HW debug screen in slot 0)
     slots = [
         env.subst(".pio/build/T41_audio/firmware.hex"),
         env.subst(".pio/build/T41/firmware.hex"),
         env.subst(".pio/build/T41_TAPE/firmware.hex"),
     ]
+    # slot 3 only from the Breaks build itself, so a Tape-only build never
+    # picks up an old Breaks hex
+    breaks = env.subst(".pio/build/T41_BREAKS/firmware.hex")
+    building_breaks = env.subst("$PIOENV") == "T41_BREAKS"
+    if building_breaks:
+        slots.append(breaks)
 
     missing = [s for s in slots if not os.path.isfile(s)]
     if missing:
         # A hex without slot 0 leaves the module with a blank screen,
         # so never write a partial image.
         print("assemble-multiboot: MISSING " + ", ".join(missing))
-        print("assemble-multiboot: build with  pio run -e T41 -e T41_audio -e T41_TAPE")
+        print("assemble-multiboot: build with  pio run -e T41 -e T41_audio -e T41_TAPE -e T41_BREAKS")
         env.Exit(1)
 
     out = env.subst("${PROGNAME}.hex")
@@ -71,8 +77,9 @@ def after_build(source, target, env):
     print("assemble-multiboot: wrote " + out)
     for slot in sorted(sizes):
         print("  slot%d: %d bytes" % (slot, sizes[slot]))
-    if sorted(sizes) != [0, 1, 2]:
-        print("assemble-multiboot: ERROR: expected slots 0, 1 and 2")
+    expected = [0, 1, 2, 3] if building_breaks else [0, 1, 2]
+    if sorted(sizes) != expected:
+        print("assemble-multiboot: ERROR: expected slots " + ", ".join(str(n) for n in expected))
         env.Exit(1)
 
 env.AddPostAction("buildprog", after_build)

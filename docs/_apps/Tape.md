@@ -298,10 +298,11 @@ the **boot target**: turn the right encoder and press Z to restart into it.
 ### Building
 
 ```
-cd software && pio run -e T41 -e T41_audio -e T41_TAPE
+cd software && pio run -e T41 -e T41_audio -e T41_TAPE -e T41_BREAKS
 ```
 
-Flash the combined `o_C-phazerville-….hex` it writes into `software/`. Never
+(With `-e T41_BREAKS` last, the image also carries Breaks in slot 3; leave
+it off for Phazerville and Tape only.) Flash the combined `o_C-phazerville-….hex` it writes into `software/`. Never
 flash a single slot's hex on its own: without slot 0 the module shows a blank
 screen.
 

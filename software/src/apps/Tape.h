@@ -140,7 +140,7 @@ public:
   // Boot targets, matching the slot-0 boot menu buttons A/B/X/Y
   static constexpr int kBootChoices = 4;
   static constexpr const char *kBootNames[kBootChoices] = {
-    "A Phazerville+Audio", "B Phazerville MIDI", "X Tape", "Y HW debug"
+    "A Phazerville+Audio", "B Phazerville MIDI", "X Tape", "Y Breaks"
   };
 
   // ---- audio

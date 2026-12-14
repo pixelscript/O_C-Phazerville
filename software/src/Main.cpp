@@ -160,6 +160,8 @@ extern "C" {
 // boot-time only; noinline so FLASHMEM sticks (free-function LTO rule)
 FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
   bool save = false;
+  bool hw_debug = false;  // X + Y held together: the HW debug screen (not saved)
+  const uint32_t first_choice = OC::calibration_data.bootchoice();
   int choice = -1;
 
   while (show) {
@@ -174,6 +176,7 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
     if (b_held) choice = 1;
     if (x_held) choice = 2;
     if (y_held) choice = 3;
+    if (x_held && y_held) hw_debug = true;
     if (choice > -1) {
       if (OC::calibration_data.bootchoice() != choice) {
         OC::calibration_data.set_bootchoice(choice);
@@ -205,8 +208,8 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
       graphics.invertRect(1, 35, 127, 9);
     }
     graphics.setPrintPos(1, 45);
-    graphics.print("Y: (HW Debug)");
-    if (any_held && 3 == OC::calibration_data.bootchoice()) {
+    graphics.print(hw_debug ? "X+Y: (HW Debug)" : "Y: Breaks");
+    if (any_held && (hw_debug || 3 == OC::calibration_data.bootchoice())) {
       graphics.invertRect(1, 45, 127, 9);
     }
 
@@ -217,12 +220,18 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
     delay(10);
   }
 
+  if (hw_debug) {
+    OC::calibration_data.set_bootchoice(first_choice);  // a one-off: the saved choice stays
+    save = false;
+  }
   if (save) {
     OC::calibration_save();
   }
 
-  // check choice and jump
-  if (OC::calibration_data.bootchoice() == 3) {
+  // check choice and jump; a choice with no image in its slot opens HW debug
+  const uint32_t choice_now = OC::calibration_data.bootchoice();
+  const bool slot_empty = *(volatile uint32_t *)(0x60000000 + choice_now * 0x100000 + 0x1000 + 4) == 0xFFFFFFFFu;
+  if (hw_debug || (slot_empty && choice_now != (uint32_t)MULTIBOOT)) {
     for (int i = 0; i < DAC_CHANNEL_COUNT; ++i) {
       // -3V to +4V
       OC::DAC::set_octave(DAC_CHANNEL(i), i-3);
@@ -245,9 +254,9 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
 // fill DMAMEM with zeroes to be safe
 extern unsigned long _heap_start;
 extern "C" FLASHMEM void startup_middle_hook(void) {
-#ifdef TAPE_FIRMWARE
-  // The tape image is never cold-booted: slot 0 jumps into it with its own
-  // audio still running (the SAI2 codec interface and its DMA). Starting our
+#ifdef STANDALONE_FIRMWARE
+  // A standalone image (Tape, Breaks) is never cold-booted: slot 0 jumps into
+  // it with its own audio still running (the SAI2 codec interface and its DMA). Starting our
   // audio on top of that can begin a stereo stream on the wrong word, which
   // swaps left and right for good, and the old DMA would keep writing into
   // our RAM. So stop all DMA and reset SAI2 first, as a cold boot would find
@@ -473,7 +482,7 @@ FLASHMEM void setup() {
 
   // use default global config file in LFS
   bool firstrun = !PhzConfig::load_config();
-#if defined(__IMXRT1062__) && !defined(TAPE_FIRMWARE)
+#if defined(__IMXRT1062__) && !defined(STANDALONE_FIRMWARE)
   if (firstrun) {
     // GLOBALS.CFG missing/corrupt: try the boot-time backup before the
     // ConfirmReset flow gets a chance to threaten a factory wipe.

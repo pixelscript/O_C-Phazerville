@@ -1,0 +1,1135 @@
+diff --git a/docs/_apps/Breaks.md b/docs/_apps/Breaks.md
+index cd19ad1..5b34dda 100644
+--- a/docs/_apps/Breaks.md
++++ b/docs/_apps/Breaks.md
+@@ -12,8 +12,9 @@ Phazerville and Tape, in the slot the boot menu calls **Y: Breaks**.
+ 
+ - **Four sample slots** (A B X Y) sharing the PSRAM: each takes just what its
+   sample needs. With 16 MB that's about **80 seconds of stereo** in all (or
+-  about **135 seconds** with samples loaded as mono). One plays at a time;
+-  switching waits for the next bar (or beat, or happens at once).
++  about **135 seconds** with samples loaded as mono). Play one at a time,
++  switching on the next bar (or beat, or at once), or **layer** them, each
++  muted and unmuted on the bar and looping its own length.
+ - **Time matching**: each break is stretched to the tempo with Capicola's
+   keyframe time stretcher, so it keeps its pitch. Or repitch it like a
+   sampler, the jungle way.
+@@ -77,7 +78,7 @@ Loading over a slot, or emptying it (Z + slot), frees its memory first.
+ 
+ | Control | Action |
+ | --- | --- |
+-| **A / B / X / Y** | Play that slot (from the next bar: Settings › Switch). |
++| **A / B / X / Y** | Play that slot (from the next bar: Settings › Switch). In **layer** mode: mute / unmute it, on the same timing. |
+ | **Hold A / B / X / Y** | Browse the SD card for a sample for that slot. |
+ | **Z** held + **A/B/X/Y** | Empty that slot. |
+ | **Left encoder** | **Volume**. |
+@@ -91,12 +92,14 @@ Loading over a slot, or emptying it (Z + slot), frees its memory first.
+ 
+ ### The main page
+ 
+-The top line shows the four slots (the one playing inverted, one waiting to
+-switch blinking, `.` for empty), the **tempo** and where it comes from (**M**
++The top line shows the four slots (playing ones inverted, one about to change
++blinking, `.` for empty; in layer mode the one the screen follows is
++underlined), the **tempo** and where it comes from (**M**
+ MIDI, **C** pulse clock, **T** loop trigger, **I** internal), and the
+ **bar.beat** of the loop.
+ 
+-Below is the **waveform** of the playing sample with the **playhead**. The
++Below is the **waveform** of the playing sample (in layer mode, the slot you
++last pressed) with the **playhead**. The
+ ticks under it are beats (taller on each bar), and the line under those is
+ the **loop window**.
+ 
+@@ -132,6 +135,27 @@ the time between two triggers **sets the loop length**, rounded to ¼, ½, 1, 2,
+ 4 … 64 beats. Without a trigger, the loop is Settings › Length long (the whole
+ sample by default). Changing Length forgets the triggers' length.
+ 
++### Layers
++
++**Settings › Slots: layer** plays the slots together. Every loaded slot starts
++playing; **A / B / X / Y** then mute and unmute them, waiting for the next bar
++(or beat, or at once: Settings › Switch). Each has a **Level** on the FX page,
++with a CV box. A slot you load in layer mode joins in.
++
++Each layer keeps **its own length**:
++
++- With **Length** on *whole* and no loop trigger, each layer loops its own
++  sample: a 1-bar loop comes round four times under a 4-bar break.
++- With a loop trigger, or a set Length, that length is a **cycle** every layer
++  restarts on. A longer layer plays its first part (or, in window mode, the
++  part Shuffle picks); a shorter one loops inside it.
++
++Shuffle, Repeat, Reverse and the effects are shared. Repeats and reverses fall
++on the same beats in every layer, so they chop together. Back in *switch*
++mode, the slot you last pressed plays on its own.
++
++The audio CPU on the System page is worth a look with four layers stretching.
++
+ ### Shuffle
+ 
+ The sample is cut into **slices** (Settings › Slice: 1/4, 1/8 or 1/16 notes).
+@@ -160,7 +184,8 @@ early so the hit lands on time.
+ | **Bits** | Bit crush, down to 3 bits. |
+ | **Rate** | Sample-rate reduction. |
+ | **Comp** | Compressor: more is a lower threshold (4:1, auto make-up, stereo-linked). |
+-| **Slot** | The slot playing. Its CV box picks a slot by voltage (0-5 V: A … Y). |
++| **Slot** | The slot playing (layer mode: the one the screen follows). Its CV box picks a slot by voltage (0-5 V: A … Y). |
++| **Level A … Y** | Each slot's level, mostly for layer mode. |
+ 
+ A held repeat (left push, or a gate) starts on the next repeat-size boundary
+ and repeats from there until you let go; then the loop carries on where it
+@@ -181,14 +206,14 @@ TR1 loop trigger, TR2 clock, TR3 repeat, TR4 next slot.
+ 
+ | Out | Signal |
+ | --- | --- |
+-| 1 | Loop start trigger |
++| 1 | Loop start trigger (of the slot followed) |
+ | 2 | Slice trigger |
+ | 3 | Beat trigger |
+ | 4 | Bar trigger |
+ | 5 | Loop ramp, 0-5 V |
+ | 6 | Output envelope, 0-5 V |
+ | 7 | Repeat gate |
+-| 8 | Slot playing (A 0 V … Y 3 V) |
++| 8 | Slot playing, or followed in layer mode (A 0 V … Y 3 V) |
+ 
+ ### Stretching
+ 
+@@ -207,6 +232,7 @@ TR1 loop trigger, TR2 clock, TR3 repeat, TR4 next slot.
+ 
+ | Setting | Options |
+ | --- | --- |
++| Slots | switch (one plays), layer (any play together) |
+ | Clock in | MIDI port to follow: any, DIN, USB dev, USB host |
+ | Tempo | auto, MIDI, clock, trigger, internal |
+ | BPM | The internal tempo, or *sample* (the sample's own) |
+diff --git a/software/src/apps/Breaks.h b/software/src/apps/Breaks.h
+index 21af21a..7a738d2 100644
+--- a/software/src/apps/Breaks.h
++++ b/software/src/apps/Breaks.h
+@@ -53,7 +53,7 @@ public:
+   // ---- CV: every modulatable value has its own box (a source and an amount)
+   enum CvDest : uint8_t {
+     CVD_VOLUME, CVD_SHUFFLE, CVD_REPEAT, CVD_REVERSE, CVD_FILTER, CVD_BITS, CVD_RATE, CVD_COMP,
+-    CVD_SLOT, CVD_COUNT
++    CVD_SLOT, CVD_LEVEL_A, CVD_LEVEL_B, CVD_LEVEL_X, CVD_LEVEL_Y, CVD_COUNT
+   };
+   struct CvAssign { int8_t src; int16_t amt; };  // src 0 = none; amt -500..+500 %
+   CvAssign cv_[CVD_COUNT];
+@@ -66,13 +66,13 @@ public:
+   // ---- FX page rows
+   enum FxRow : uint8_t {
+     FX_VOLUME, FX_SHUFFLE, FX_REPEAT, FX_REPEAT_DIV, FX_REVERSE, FX_FILTER, FX_BITS, FX_RATE, FX_COMP,
+-    FX_SLOT, FX_ROWS
++    FX_SLOT, FX_LEVEL_A, FX_LEVEL_B, FX_LEVEL_X, FX_LEVEL_Y, FX_ROWS
+   };
+ 
+   // ---- settings page rows
+   enum ClockPort : uint8_t { PORT_ANY, PORT_DIN, PORT_USB, PORT_HOST, PORT_COUNT };
+   enum Setting : uint8_t {
+-    SET_CLOCK_PORT, SET_TEMPO, SET_BPM, SET_FOLLOW, SET_BPB, SET_LENGTH, SET_SLICE, SET_SHUFFLE_MODE,
++    SET_SLOTS, SET_CLOCK_PORT, SET_TEMPO, SET_BPM, SET_FOLLOW, SET_BPB, SET_LENGTH, SET_SLICE, SET_SHUFFLE_MODE,
+     SET_REROLL, SET_SWITCH, SET_STRETCH, SET_GRAIN, SET_NORMALISE, SET_MONO, SET_PPQN,
+     SET_TR1, SET_TR2, SET_TR3, SET_TR4, SET_COUNT
+   };
+@@ -191,7 +191,8 @@ public:
+   void ResetParams() {
+     static const int32_t def[breaks::P_COUNT] = {
+       800, 0, 0, 0, 0, 0, 0, 0,
+-      1, 0, 1, 1, 0, 0, 64, 4, 0, breaks::TEMPO_AUTO, 0, 1, 4
++      1, 0, 1, 1, 0, 0, 64, 4, 0, breaks::TEMPO_AUTO, 0, 1, 4,
++      1000, 1000, 1000, 1000, 0
+     };
+     for (int p = 0; p < breaks::P_COUNT; ++p) p_[p] = def[p];
+     for (int d = 0; d < CVD_COUNT; ++d) cv_[d] = CvAssign{0, 100};
+@@ -273,6 +274,8 @@ public:
+     p_[P_BPM] = p_[P_BPM] ? constrain(p_[P_BPM], 400, 3000) : 0;
+     p_[P_FOLLOW] = constrain(p_[P_FOLLOW], 0, 1);
+     p_[P_PPQN] = constrain(p_[P_PPQN], 1, 24);
++    for (int p = P_LEVEL_A; p <= P_LEVEL_Y; ++p) p_[p] = constrain(p_[p], 0, 1000);
++    p_[P_LAYER] = constrain(p_[P_LAYER], 0, 1);
+   }
+ 
+   // ---- drawing helpers (as in Tape: label | value | CV box)
+@@ -315,13 +318,15 @@ public:
+   static int FxParam(int row) {
+     static const int8_t map[FX_ROWS] = {
+       breaks::P_VOLUME, breaks::P_SHUFFLE, breaks::P_REPEAT, breaks::P_REPEAT_DIV, breaks::P_REVERSE,
+-      breaks::P_FILTER, breaks::P_BITS, breaks::P_RATE, breaks::P_COMP, -1
++      breaks::P_FILTER, breaks::P_BITS, breaks::P_RATE, breaks::P_COMP, -1,
++      breaks::P_LEVEL_A, breaks::P_LEVEL_B, breaks::P_LEVEL_X, breaks::P_LEVEL_Y
+     };
+     return map[row];
+   }
+   static int FxDest(int row) {
+     static const int8_t map[FX_ROWS] = {
+-      CVD_VOLUME, CVD_SHUFFLE, CVD_REPEAT, -1, CVD_REVERSE, CVD_FILTER, CVD_BITS, CVD_RATE, CVD_COMP, CVD_SLOT
++      CVD_VOLUME, CVD_SHUFFLE, CVD_REPEAT, -1, CVD_REVERSE, CVD_FILTER, CVD_BITS, CVD_RATE, CVD_COMP, CVD_SLOT,
++      CVD_LEVEL_A, CVD_LEVEL_B, CVD_LEVEL_X, CVD_LEVEL_Y
+     };
+     return map[row];
+   }
+@@ -368,7 +373,8 @@ public:
+ 
+   void DrawFxPage() const {
+     static const char *const labels[FX_ROWS] = {
+-      "Volume", "Shuffle", "Repeat", "Rpt size", "Reverse", "Filter", "Bits", "Rate", "Comp", "Slot"
++      "Volume", "Shuffle", "Repeat", "Rpt size", "Reverse", "Filter", "Bits", "Rate", "Comp", "Slot",
++      "Level A", "Level B", "Level X", "Level Y"
+     };
+     char buf[12];
+     for (int r = 0; r < 5; ++r) {
+@@ -416,7 +422,8 @@ public:
+   // ---- CV page: read-only overview of the inputs and what they drive
+   static const char *CvDestName(int d) {
+     static const char *const n[CVD_COUNT] = {
+-      "Volume", "Shuffle", "Repeat", "Reverse", "Filter", "Bits", "Rate", "Comp", "Slot"
++      "Volume", "Shuffle", "Repeat", "Reverse", "Filter", "Bits", "Rate", "Comp", "Slot",
++      "Level A", "Level B", "Level X", "Level Y"
+     };
+     return n[d];
+   }
+@@ -532,7 +539,7 @@ public:
+   void DrawSettings() const {
+     using namespace breaks;
+     static const char *const labels[SET_COUNT] = {
+-      "Clock in", "Tempo", "BPM", "MIDI start", "Beats/bar", "Length", "Slice", "Shuffle",
++      "Slots", "Clock in", "Tempo", "BPM", "MIDI start", "Beats/bar", "Length", "Slice", "Shuffle",
+       "Reroll", "Switch", "Stretch", "Grain", "Normalise", "Load as", "Clock PPQN",
+       "TR1", "TR2", "TR3", "TR4"
+     };
+@@ -547,6 +554,7 @@ public:
+       graphics.print(labels[i]);
+       graphics.setPrintPos(66, y);
+       switch (i) {
++        case SET_SLOTS: graphics.print(p_[P_LAYER] ? "layer" : "switch"); break;
+         case SET_CLOCK_PORT: graphics.print(ports[clock_port_]); break;
+         case SET_TEMPO: graphics.print(TempoName(p_[P_TEMPO_SRC])); break;
+         case SET_BPM:
+@@ -575,6 +583,7 @@ public:
+   void EditSetting(int delta) {
+     using namespace breaks;
+     switch (set_cursor_) {
++      case SET_SLOTS: SetParam(P_LAYER, delta > 0); break;
+       case SET_CLOCK_PORT: clock_port_ = constrain(clock_port_ + delta, 0, (int)PORT_COUNT - 1); MarkDirty(); break;
+       case SET_TEMPO: SetParam(P_TEMPO_SRC, constrain(p_[P_TEMPO_SRC] + delta, 0, (int)TEMPO_SRC_COUNT - 1)); break;
+       case SET_BPM: {
+@@ -703,14 +712,17 @@ public:
+     const uint32_t now = millis();
+     const int active = deck_ ? deck_->engine().slot() : 0;
+     const int pending = deck_ ? deck_->engine().pending_slot() : -1;
++    // slots: playing inverted, about to change blinking; layer mode: focus underlined
++    const bool layered = deck_ && deck_->engine().layered();
+     for (int s = 0; s < kSlots; ++s) {
+       const int x = 1 + s * 8;
+       graphics.setPrintPos(x, 1);
+       const bool loaded = slots_[s].ready;
+       graphics.print(loaded ? (char)"ABXY"[s] : '.');
+-      if (s == active) graphics.invertRect(x - 1, 0, 7, 9);
+-      else if (s == pending && (now & 0x80)) graphics.invertRect(x - 1, 0, 7, 9);
+-      if (now < gate_flash_until_[s]) graphics.drawHLine(x - 1, 9, 7);
++      const bool on = deck_ && deck_->engine().layer_on(s);
++      const bool changing = layered ? deck_->engine().toggle_pending(s) : s == pending;
++      if (changing ? (on != (bool)(now & 0x80)) : on) graphics.invertRect(x - 1, 0, 7, 9);
++      if ((layered && s == active) || now < gate_flash_until_[s]) graphics.drawHLine(x - 1, 9, 7);
+     }
+     if (!deck_) return;
+     const breaks::BreakEngine &e = deck_->engine();
+@@ -852,6 +864,10 @@ public:
+       if (!a.src) continue;
+       m.add[d] = (int32_t)(volts[a.src - 1] * a.amt * 0.01f * 200.0f);
+     }
++    for (int k = 0; k < kSlots; ++k) {
++      const CvAssign a = cv_[CVD_LEVEL_A + k];
++      if (a.src) m.level_add[k] = (int32_t)(volts[a.src - 1] * a.amt * 0.01f * 200.0f);
++    }
+     // slot: 0 .. 5 V picks A .. Y
+     if (cv_[CVD_SLOT].src) {
+       const float v = volts[cv_[CVD_SLOT].src - 1] * cv_[CVD_SLOT].amt * 0.01f;
+@@ -950,7 +966,8 @@ public:
+   void OnSlotButton(int s, const UI::Event &event) {
+     const bool z_held = event.mask & OC::CONTROL_BUTTON_Z;
+     if (event.type == UI::EVENT_BUTTON_PRESS && !z_held) {
+-      SelectSlot(s);
++      if (p_[breaks::P_LAYER] && slots_[s].ready) Post(breaks::CMD_TOGGLE, 0, s);  // layer: mute / unmute
++      else SelectSlot(s);
+     } else if (event.type == UI::EVENT_BUTTON_PRESS && z_held) {
+       // Z + slot: empty it
+       z_combo_ = true;
+diff --git a/software/src/breaks/BreakEngine.h b/software/src/breaks/BreakEngine.h
+index 7b1ef42..6fb9b49 100644
+--- a/software/src/breaks/BreakEngine.h
++++ b/software/src/breaks/BreakEngine.h
+@@ -7,8 +7,10 @@
+ //
+ // Model
+ // -----
+-// Four sample slots (A B X Y); one plays at a time. Each sample knows its own
+-// tempo (from its file name) and length in beats, so it can be cut into
++// Four sample slots (A B X Y), each a layer with its own reader and
++// sequencer. In switch mode one plays at a time; in layer mode any of them
++// play together, muted and unmuted on the beat or bar. Each sample knows its
++// own tempo (from its file name) and length in beats, so it can be cut into
+ // slices on the beat grid and stretched to the current tempo.
+ //
+ // Tempo comes from, in order (Tempo setting "auto"): MIDI clock, a pulse
+@@ -19,6 +21,10 @@
+ // sample. A loop trigger restarts it. The time between two triggers sets the
+ // loop length when a clock gives the tempo (rounded to 1/4 .. 64 beats), or
+ // sets the tempo when nothing else does (the loop length stays as set).
++// In layer mode each layer keeps its own length: with Length "whole" and no
++// trigger each loops its own sample; otherwise that length is a cycle they all
++// restart on, a longer layer playing its first part and a shorter one looping
++// inside it.
+ //
+ // Every slice (1/4, 1/8 or 1/16 note) the sequencer picks what plays:
+ //  * Shuffle, slice mode: each slice may be swapped for another slice of the
+@@ -154,6 +160,11 @@ enum Param : uint8_t {
+   P_BPM,           // internal tempo x10; 0 = the sample's own
+   P_FOLLOW,        // MIDI start/stop runs the transport
+   P_PPQN,          // pulse clock: pulses per beat
++  P_LEVEL_A,       // 0..1000, one per slot (A B X Y)
++  P_LEVEL_B,
++  P_LEVEL_X,
++  P_LEVEL_Y,
++  P_LAYER,         // 0 switch (one slot plays), 1 layer (any play together)
+   P_COUNT
+ };
+ 
+@@ -169,6 +180,8 @@ enum CommandType : uint8_t {
+   CMD_REROLL,       // a new shuffle seed now
+   CMD_REPEAT_HOLD,  // arg = held
+   CMD_CLEAR_LENGTH, // forget the length the triggers set
++  CMD_TOGGLE,       // arg = slot: layer mode, mute / unmute (as the Switch setting says)
++  CMD_FOCUS,        // arg = slot: the one the screen and CV outs follow (layer mode)
+ };
+ 
+ struct Command {
+@@ -177,10 +190,11 @@ struct Command {
+   int32_t arg;
+ };
+ 
+-// CV modulation, set from the core ISR (added to P_VOLUME .. P_COMP, in their
+-// own units), plus a slot chosen by CV (-1 = none)
++// CV modulation, set from the core ISR (added to P_VOLUME .. P_COMP and the
++// slot levels, in their own units), plus a slot chosen by CV (-1 = none)
+ struct Mods {
+   int32_t add[P_MOD_COUNT] = {};
++  int32_t level_add[kSlots] = {};
+   int8_t slot = -1;
+ };
+ 
+@@ -192,9 +206,11 @@ public:
+   void Init(Slot *slots, uint32_t sample_rate) {
+     slots_ = slots;
+     sr_ = (float)sample_rate;
+-    stretch_.Init();
+-    stretch_.SetLeash(params_[P_GRAIN]);
+-    stretch_.SetPunchFade(kPunchFade);
++    for (Layer &ly : layers_) {
++      ly.st.Init();
++      ly.st.SetLeash(params_[P_GRAIN]);
++      ly.st.SetPunchFade(kPunchFade);
++    }
+     midi_.Reset();
+     midi_.tpb = 24;
+     pulse_.Reset();
+@@ -204,38 +220,51 @@ public:
+     comp_att_ = expf(-1.0f / (0.005f * sr_));
+     comp_rel_ = expf(-1.0f / (0.120f * sr_));
+     env_coef_ = expf(-1.0f / (0.010f * sr_));
++    layer_step_ = 1.0f / kPunchFade;
+     UpdateFilter();
+     UpdateCrush();
+   }
+ 
+   // ---- commands, at the start of a block
+   void Apply(const Command &c) {
++    const bool slot_ok = c.arg >= 0 && c.arg < kSlots;
+     switch (c.type) {
+       case CMD_PARAM: SetParam(c.track, c.arg); break;
+       case CMD_SELECT:
+-        if (c.arg >= 0 && c.arg < kSlots) {
+-          pending_slot_ = c.arg;
+-          if (params_[P_SWITCH] == 2 || !running_ || !playing_) SwitchNow();
+-        }
++        if (!slot_ok) break;
++        if (Layered()) { focus_ = c.arg; break; }
++        pending_slot_ = c.arg;
++        if (params_[P_SWITCH] == 2 || !running_ || !playing_) SwitchNow();
++        break;
++      case CMD_TOGGLE:
++        if (!slot_ok) break;
++        focus_ = c.arg;
++        if (!Layered()) { Apply(Command{CMD_SELECT, 0, c.arg}); break; }
++        pending_toggle_ ^= 1u << c.arg;
++        if (params_[P_SWITCH] == 2 || !running_ || !playing_) ApplyToggles();
++        break;
++      case CMD_FOCUS:
++        if (slot_ok) focus_ = c.arg;
+         break;
+       case CMD_SLOT_CLEAR:
+         ++clears_;  // (the loader frees the slot's memory once it sees this)
+-        if (c.arg >= 0 && c.arg < kSlots) {
++        if (slot_ok) {
+           slots_[c.arg].ready = false;
+-          stretch_.Forget(slots_[c.arg].pcm);
+-          if (c.arg == slot_) silent_ = true;
++          for (Layer &ly : layers_) ly.st.Forget(slots_[c.arg].pcm);
+         }
+         break;
+       case CMD_SLOT_READY:
+-        if (c.arg >= 0 && c.arg < kSlots && slots_[c.arg].frames >= 64 && slots_[c.arg].kf.count >= 2) {
++        if (slot_ok && slots_[c.arg].frames >= 64 && slots_[c.arg].kf.count >= 2) {
+           slots_[c.arg].ready = true;
+-          if (c.arg == slot_) { silent_ = false; force_punch_ = true; }
+-          if (!slots_[slot_].ready) { slot_ = c.arg; pending_slot_ = -1; silent_ = false; force_punch_ = true; }
++          layers_[c.arg].Replan();
++          // the first sample in plays; in layer mode every new one does
++          if (Layered()) { on_ |= 1u << c.arg; focus_ = c.arg; }
++          else if (!slots_[slot_].ready || c.arg == slot_) { slot_ = focus_ = c.arg; pending_slot_ = -1; }
+         }
+         break;
+       case CMD_TRANSPORT:
+         running_ = c.arg != 0;
+-        if (running_) force_punch_ = true;
++        if (running_) ReplanAll();
+         break;
+       case CMD_RESTART: Restart(); break;
+       case CMD_REROLL: seed_ = Hash(seed_, 0x5eed); break;
+@@ -302,23 +331,40 @@ public:
+     UpdateTempo(n);
+     const double dbeat = bpm_ / (60.0 * sr_);
+     const float vol = Clamp01((params_[P_VOLUME] + mods_.add[P_VOLUME]) * 0.001f);
++    float lvl[kSlots];
++    for (int k = 0; k < kSlots; ++k)
++      lvl[k] = Clamp01((params_[P_LEVEL_A + k] + mods_.level_add[k]) * 0.001f) * slots_[k].gain;
+     for (int i = 0; i < n; ++i) {
+-      float l = 0, r = 0;
+-      const bool ready = !silent_ && slots_[slot_].ready;
+-      const bool play = running_ && ready;
++      const bool any = AnyAudible();
++      const bool play = running_ && any;
+       // a short fade in and out with the transport: keep playing while it fades
+       if (play) run_gain_ = 1.0f;  // (the punch's own fade covers a start)
+       else run_gain_ *= 0.995f;
+       if (!play && run_gain_ < 1e-4f) run_gain_ = 0.0f;
+-      if (ready && (play || run_gain_ > 0.0f)) {
+-        Sequence();
+-        if (slots_[slot_].ready) stretch_.Render(grid_, grid_speed_, fence_, l, r);
++      float l = 0, r = 0;
++      if (any && (play || run_gain_ > 0.0f)) {
++        Clock_();
++        const double ahead = kPunchFade * dbeat;
++        for (int k = 0; k < kSlots; ++k) {
++          Layer &ly = layers_[k];
++          const bool want = slots_[k].ready && Wanted(k);
++          // each layer fades in and out over a punch fade
++          if (want) ly.gain = ly.gain + layer_step_ > 1.0f ? 1.0f : ly.gain + layer_step_;
++          else ly.gain = ly.gain - layer_step_ < 0.0f ? 0.0f : ly.gain - layer_step_;
++          if (!slots_[k].ready) { ly.gain = 0; ly.Replan(); continue; }
++          if (ly.gain <= 0.0f) { ly.Replan(); continue; }  // (silent: picks up where it should be)
++          Sequence(k, ahead);
++          float a, b;
++          ly.st.Render(ly.grid, ly.grid_speed, ly.fence, a, b);
++          const float g = lvl[k] * ly.gain;
++          l += a * g;
++          r += b * g;
++        }
+         beat_ += dbeat + beat_trim_;
+       }
+       playing_ = play;
+-      const float g = vol * slots_[slot_].gain * run_gain_;
+-      l *= g;
+-      r *= g;
++      l *= vol * run_gain_;
++      r *= vol * run_gain_;
+       Effects(l, r);
+       Limit(l, r);
+       out_l[i] = Sat16((int32_t)lrintf(l));
+@@ -330,31 +376,36 @@ public:
+   // ---- status, for the UI (single words: read without locking)
+   uint64_t now() const { return now_; }
+   uint32_t clears() const { return clears_; }      // slot clears done
+-  int slot() const { return slot_; }
++  bool layered() const { return Layered(); }
++  int slot() const { return focus_; }              // the one playing (switch) or last touched (layer)
+   int pending_slot() const { return pending_slot_; }
++  bool layer_on(int s) const { return Layered() ? (on_ >> s) & 1 : s == slot_; }
++  bool toggle_pending(int s) const { return (pending_toggle_ >> s) & 1; }
+   bool running() const { return running_; }
+   bool playing() const { return playing_; }
+   float bpm() const { return (float)bpm_; }
+   TempoSrc tempo_source() const { return src_; }
+-  double beat() const { return beat_; }               // beats since the loop origin
+-  float loop_start() const { return (float)start_; }  // beats into the sample
+-  float loop_length() const { return (float)loop_len_; }
++  double beat() const { return beat_; }            // beats since the loop origin
+   float trig_length() const { return (float)trig_len_; }
+-  double head() const { return stretch_.head(); }      // frames into the playing sample
+-  uint32_t loops() const { return loops_; }            // loop starts (CV out triggers)
+-  uint32_t steps() const { return step_count_; }       // slice starts
++  // per slot (the focus slot by default)
++  float loop_start(int s = -1) const { return (float)L(s).start; }  // beats into the sample
++  float loop_length(int s = -1) const { return (float)L(s).len; }
++  double head(int s = -1) const { return L(s).st.head(); }          // frames into the sample
++  bool repeating(int s = -1) const { return L(s).rep_active; }
++  bool reversed(int s = -1) const { return L(s).rev; }
++  int step_in_loop(int s = -1) const { return L(s).step_in_loop; }
++  int steps_per_loop(int s = -1) const { return L(s).steps_per_loop; }
++  const Stretcher &stretcher(int s = -1) const { return L(s).st; }
++  // counters for the CV outs: loop and slice starts of the focus slot, beats, bars
++  uint32_t loops() const { return layers_[focus_].loops; }
++  uint32_t steps() const { return layers_[focus_].steps; }
+   uint32_t beats_count() const { return beat_count_; }
+   uint32_t bars_count() const { return bar_count_; }
+-  bool repeating() const { return rep_active_; }
+-  bool reversed() const { return step_rev_; }
+-  int step_in_loop() const { return step_in_loop_; }
+-  int steps_per_loop() const { return steps_per_loop_; }
+-  float step_beats() const { return (float)step_; }
++  float step_beats() const { return (float)SliceBeats(); }
+   float envelope() const { return env_; }             // output level, 0..1
+   float gain_reduction() const { return gr_db_; }     // compressor, dB
+   bool limiting() const { return lim_gain_ < 0.999f; }
+   int32_t param(int p) const { return params_[p]; }
+-  const Stretcher &stretcher() const { return stretch_; }
+   const Slot &slot_info(int s) const { return slots_[s]; }
+ 
+   // Loop length a trigger gap of `beats` rounds to: 1/4 .. 64 beats, in powers
+@@ -376,11 +427,40 @@ public:
+   static float Hash01(uint32_t a, uint32_t b) { return (Hash(a, b) >> 8) * (1.0f / 16777216.0f); }
+ 
+ private:
++  // One slot's reader and sequencer
++  struct Layer {
++    Stretcher st;
++    float gain = 0.0f;          // fades with mutes and switches
++    // sequencer
++    int64_t loop_key = -1;      // which pass of its loop (and of the cycle)
++    int step = -1;              // slice in its loop
++    int steps_per_loop = 1, step_in_loop = 0;
++    double len = 4;             // its loop, beats
++    double start = 0;           // window start, beats into the sample
++    double src = 0;             // this slice's start in the sample, beats
++    bool rev = false;
++    uint32_t seed = 0;
++    uint32_t loops = 0, steps = 0;
++    // beat repeat
++    bool rep_active = false;
++    double rep_from = 0, rep_src = 0, rep_len = 0.25;
++    int64_t rep_n = -1;
++    // reader
++    double grid = 0;            // unwrapped read position, frames
++    float grid_speed = 1.0f;
++    double last_target = 0;
++    double fence = 0;
++    bool punch = true;
++
++    void Replan() { loop_key = -1; step = -1; rep_active = false; punch = true; }
++  };
++
+   Slot *slots_ = nullptr;
+   float sr_ = kDefaultSampleRate;
+   uint64_t now_ = 0;
+-  volatile uint32_t clears_ = 0;          // frames since start (64-bit: never wraps)
+-  Stretcher stretch_;
++  volatile uint32_t clears_ = 0;
++  Layer layers_[kSlots];
++  float layer_step_ = 1.0f / 48.0f;
+   Mods mods_;
+   int cv_slot_ = -1;
+ 
+@@ -392,13 +472,14 @@ private:
+     0, 0,   // switch on the bar, stretch
+     64,     // grain
+     4, 0,   // 4/4, whole sample
+-    TEMPO_AUTO, 0, 1, 4
++    TEMPO_AUTO, 0, 1, 4,
++    1000, 1000, 1000, 1000,  // slot levels
++    0       // switch mode
+   };
+ 
+   // transport and tempo
+   bool running_ = true;
+   bool playing_ = false;
+-  bool silent_ = false;
+   float run_gain_ = 0.0f;
+   double bpm_ = 120.0;
+   double beat_ = 0;          // beats since the loop origin
+@@ -411,34 +492,18 @@ private:
+   bool trig_valid_ = false;
+   double trig_len_ = 0;      // loop length from triggers (beats), 0 = none
+ 
+-  // sequencer
+-  int slot_ = 0;
++  // slots
++  int slot_ = 0;             // switch mode: the one playing
++  int focus_ = 0;            // the one the screen follows
+   int pending_slot_ = -1;
+-  bool force_punch_ = true;
++  uint32_t on_ = 1;          // layer mode: the ones playing
++  uint32_t pending_toggle_ = 0;
+   uint32_t seed_ = 0x1234567u;
+-  uint32_t loop_seed_ = 0x1234567u;
+-  double start_ = 0;         // loop window start, beats into the sample
+-  double loop_len_ = 4;      // beats
+-  double step_ = 0.5;        // slice, beats
+-  int64_t step_abs_ = -1;    // slice count since the origin
+-  int64_t loop_abs_ = -1;
+-  int steps_per_loop_ = 8, step_in_loop_ = 0;
+-  double step_src_ = 0;      // slice start in the sample, beats
+-  bool step_rev_ = false;
+-  uint32_t loops_ = 0, step_count_ = 0, beat_count_ = 0, bar_count_ = 0;
+-  int64_t beat_abs_ = -1, bar_abs_ = -1;
+-  // beat repeat
+-  bool rep_active_ = false, rep_hold_ = false;
++  uint32_t beat_count_ = 0, bar_count_ = 0;
++  int64_t beat_abs_ = -1;
++  // beat repeat, held
++  bool rep_hold_ = false;
+   bool repeat_hold_ui_ = false, repeat_hold_gate_ = false;
+-  double rep_from_ = 0;      // loop beat it started at
+-  double rep_src_ = 0;       // sample beat it repeats from
+-  double rep_len_ = 0.25;
+-  int64_t rep_n_ = -1;
+-  // reader
+-  double grid_ = 0;          // unwrapped read position, frames
+-  float grid_speed_ = 1.0f;
+-  double fence_ = 0;         // end of the slice being read (same frames as grid_)
+-  double last_target_ = 0;
+ 
+   // output
+   float flt_g_ = 0, flt_k_ = 1.4f;
+@@ -446,7 +511,6 @@ private:
+   float s1l_ = 0, s2l_ = 0, s1r_ = 0, s2r_ = 0;
+   float crush_step_ = 0;     // quantiser step, 0 = off
+   float deci_inc_ = 1.0f, deci_ph_ = 1.0f, deci_l_ = 0, deci_r_ = 0;
+-  float comp_thr_ = 0, comp_ratio_ = 4.0f, comp_makeup_ = 1.0f;
+   float comp_att_ = 0, comp_rel_ = 0, comp_env_db_ = -120.0f, gr_db_ = 0;
+   float env_ = 0, env_coef_ = 0;
+   float lim_gain_ = 1.0f, rel_ = 0;
+@@ -455,19 +519,41 @@ private:
+ 
+   static float Clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
+ 
++  const Layer &L(int s) const { return layers_[s < 0 ? focus_ : s]; }
++  bool Layered() const { return params_[P_LAYER] != 0; }
++  bool Wanted(int k) const { return Layered() ? ((on_ >> k) & 1) : k == slot_; }
++  bool AnyAudible() const {
++    for (int k = 0; k < kSlots; ++k)
++      if (slots_[k].ready && (Wanted(k) || layers_[k].gain > 0.0f)) return true;
++    return false;
++  }
++  void ReplanAll() { for (Layer &ly : layers_) ly.Replan(); }
++
+   int CurrentOrPending() const { return pending_slot_ >= 0 ? pending_slot_ : slot_; }
+ 
+   void SetParam(int p, int32_t v) {
+     if (p < 0 || p >= P_COUNT) return;
+     params_[p] = v;
+     switch (p) {
+-      case P_GRAIN: stretch_.SetLeash(v); break;
+-      case P_REPITCH: stretch_.SetRepitch(v != 0); break;
++      case P_GRAIN: for (Layer &ly : layers_) ly.st.SetLeash(v); break;
++      case P_REPITCH: for (Layer &ly : layers_) ly.st.SetRepitch(v != 0); break;
+       case P_PPQN: pulse_.tpb = v < 1 ? 1 : v; pulse_.Reset(); break;
+-      case P_LENGTH: trig_len_ = 0; break;
++      case P_LENGTH: trig_len_ = 0; ReplanAll(); break;
+       case P_FILTER: UpdateFilter(); break;
+       case P_BITS: case P_RATE: UpdateCrush(); break;
+-      case P_SLICE: case P_SHUFFLE_MODE: step_abs_ = -1; break;  // re-plan at the next frame
++      case P_SLICE: case P_SHUFFLE_MODE: ReplanAll(); break;
++      case P_LAYER:
++        // into layer mode: every loaded slot plays; back to switch mode: the focus slot
++        if (v) {
++          on_ = 0;
++          for (int k = 0; k < kSlots; ++k)
++            if (slots_[k].ready) { on_ |= 1u << k; if (k != slot_) layers_[k].Replan(); }
++        } else if (slots_[focus_].ready) {
++          slot_ = focus_;
++        }
++        pending_slot_ = -1;
++        pending_toggle_ = 0;
++        break;
+       default: break;
+     }
+   }
+@@ -482,9 +568,16 @@ private:
+     return TEMPO_INTERNAL;
+   }
+ 
+-  double SetLengthBeats() const {
++  // the slot the tempo follows when nothing else gives it
++  int TempoSlot() const { return slots_[focus_].ready ? focus_ : slot_; }
++
++  // The cycle every layer restarts on (beats), or 0 for none (layer mode,
++  // whole samples, no trigger)
++  double Cycle() const {
++    if (trig_len_ > 0) return trig_len_;
+     const int q = params_[P_LENGTH];
+     if (q > 0) return q * 0.25;
++    if (Layered()) return 0;
+     return slots_[slot_].ready ? slots_[slot_].beats : 4.0;
+   }
+ 
+@@ -495,23 +588,22 @@ private:
+     if (clk && clk->locked) {
+       bpm_ = clk->Bpm(sr_);
+       // follow the clock's beat: nudge within a block, jump if far out
+-      const double target = clk->BeatPos((double)now_) - clock_origin_;
+-      const double err = target - beat_;
+-      const double wrap = loop_len_ > 0 ? loop_len_ : 4.0;
+-      double e = fmod(err, wrap);
+-      if (e > wrap * 0.5) e -= wrap;
+-      if (e < -wrap * 0.5) e += wrap;
++      const double e = clk->BeatPos((double)now_) - clock_origin_ - beat_;
+       if (fabs(e) > 0.125) {
+         beat_ += e;
+-        step_abs_ = -1;  // replan: a jump
++        ReplanAll();  // a jump
+       } else {
+         beat_trim_ = e / n * 0.5;
+       }
+     } else if (src_ == TEMPO_TRIG && trig_dt_ > 0) {
+-      bpm_ = SetLengthBeats() * 60.0 * sr_ / trig_dt_;
++      // the gap between triggers is the loop (or the focus sample, if whole)
++      const double c = Cycle();
++      const int t = TempoSlot();
++      bpm_ = (c > 0 ? c : (slots_[t].ready ? slots_[t].beats : 4.0)) * 60.0 * sr_ / trig_dt_;
+     } else if (src_ == TEMPO_INTERNAL) {
+       const int b = params_[P_BPM];
+-      bpm_ = b > 0 ? b * 0.1 : (slots_[slot_].ready ? slots_[slot_].bpm : 120.0);
++      const int t = TempoSlot();
++      bpm_ = b > 0 ? b * 0.1 : (slots_[t].ready ? slots_[t].bpm : 120.0);
+     }
+     if (bpm_ < 20.0) bpm_ = 20.0;
+     if (bpm_ > 400.0) bpm_ = 400.0;
+@@ -522,192 +614,200 @@ private:
+     const Clock *clk = src_ == TEMPO_MIDI ? &midi_ : src_ == TEMPO_CLOCK ? &pulse_ : nullptr;
+     if (clk && clk->locked) clock_origin_ = at_beat >= 0 ? at_beat : clk->BeatPos((double)now_);
+     beat_ = 0;
+-    step_abs_ = -1;
+-    loop_abs_ = -1;
+-    beat_abs_ = bar_abs_ = -1;
+-    rep_active_ = false;
+-    rep_hold_ = false;
+-    force_punch_ = true;
++    beat_abs_ = -1;
++    ReplanAll();
+   }
+ 
+   void SwitchNow() {
+-    if (pending_slot_ < 0) return;
+-    if (slots_[pending_slot_].ready) {
+-      slot_ = pending_slot_;
+-      silent_ = false;
+-      step_abs_ = -1;  // re-plan this slice from the new sample
+-      force_punch_ = true;
++    if (pending_slot_ >= 0 && slots_[pending_slot_].ready) {
++      slot_ = focus_ = pending_slot_;
++      layers_[slot_].Replan();
+     }
+     pending_slot_ = -1;
+   }
+ 
++  void ApplyToggles() {
++    for (int k = 0; k < kSlots; ++k) {
++      if (!((pending_toggle_ >> k) & 1)) continue;
++      on_ ^= 1u << k;
++      if ((on_ >> k) & 1) layers_[k].Replan();
++    }
++    pending_toggle_ = 0;
++  }
++
+   double SliceBeats() const {
+     static const double kSlice[] = {1.0, 0.5, 0.25};
+     const int s = params_[P_SLICE];
+     return kSlice[s < 0 ? 0 : s > 2 ? 2 : s];
+   }
+ 
+-  double LoopLength() const {
+-    if (trig_len_ > 0) return trig_len_;
+-    return SetLengthBeats();
+-  }
+-
+   int ModParam(int p, int lo, int hi) const {
+     int v = params_[p] + mods_.add[p];
+     return v < lo ? lo : v > hi ? hi : v;
+   }
+ 
+-  // Once a frame: where the sample should be read now. Each slice (and each
+-  // repeat) starts with a new grain, seated a punch fade early so that it is
+-  // at full level exactly on the slice start: `ahead` is that lead, in beats.
+-  void Sequence() {
+-    if (beat_ < 0) beat_ = 0;
+-    step_ = SliceBeats();
+-    const double ahead = kPunchFade * bpm_ / (60.0 * sr_);
++  double RepeatLen() const {
++    static const double kDiv[] = {0.5, 0.25, 0.125, 0.0625};
++    const int d = params_[P_REPEAT_DIV];
++    return kDiv[d < 0 ? 0 : d > 3 ? 3 : d];
++  }
++
++  // Once a frame, before the layers: beats, bars, and what waits for them
++  // (slot switches, mutes), a punch lead early as in Sequence
++  void Clock_() {
++    const double b = beat_ + kPunchFade * bpm_ / (60.0 * sr_);
++    const int64_t ba = (int64_t)floor(b + 1e-9);
++    if (ba == beat_abs_) return;
++    const int bpb = params_[P_BEATS_PER_BAR] > 0 ? params_[P_BEATS_PER_BAR] : 4;
++    const bool bar = ba % bpb == 0;
++    beat_abs_ = ba;
++    ++beat_count_;
++    if (bar) ++bar_count_;
++    const bool now = params_[P_SWITCH] == 1 || ba % bpb == 0;
++    if (now && pending_slot_ >= 0) SwitchNow();
++    if (now && pending_toggle_) ApplyToggles();
++  }
++
++  // Where slot k's sample should be read now. Each slice (and each repeat)
++  // starts with a new grain, seated a punch fade early so that it is at full
++  // level exactly on the slice start: `ahead` is that lead, in beats.
++  void Sequence(int k, double ahead) {
++    Layer &ly = layers_[k];
++    const Slot &s = slots_[k];
++    const double step = SliceBeats();
+     const double b = beat_ + ahead;
+-    const int64_t sa = (int64_t)floor(b / step_ + 1e-9);
+-    bool jump = false;
+-
+-    if (sa != step_abs_) {
+-      // bars and beats (CV outs), and slot switches on the boundary
+-      const int64_t ba = (int64_t)floor(b + 1e-9);
+-      const int bpb = params_[P_BEATS_PER_BAR] > 0 ? params_[P_BEATS_PER_BAR] : 4;
+-      if (ba != beat_abs_) {
+-        beat_abs_ = ba;
+-        ++beat_count_;
+-        const int64_t bar = ba / bpb;
+-        if (bar != bar_abs_) { bar_abs_ = bar; ++bar_count_; }
+-        if (pending_slot_ >= 0 && (params_[P_SWITCH] == 1 || ba % bpb == 0)) SwitchNow();
++
++    // its loop: its own length, inside the cycle (switch mode: the cycle)
++    const double cyc = Cycle();
++    double len = Layered() ? (cyc > 0 && cyc < s.beats ? cyc : s.beats) : cyc;
++    if (len < step) len = step;
++    const int64_t ci = cyc > 0 ? (int64_t)floor(b / cyc + 1e-9) : 0;
++    const double bc = b - ci * cyc;                 // beats into the cycle
++    const int64_t lap = (int64_t)floor(bc / len + 1e-9);
++    const double bl = bc - lap * len;               // beats into its loop
++    const int64_t key = ci * 4096 + lap;
++    const int i = (int)floor(bl / step + 1e-9);
++    const int64_t g = (int64_t)floor(b / step + 1e-9);  // the shared slice grid
++    bool jump = ly.punch;
++    ly.punch = false;
++
++    if (key != ly.loop_key || i != ly.step) {
++      if (key != ly.loop_key) {
++        ly.loop_key = key;
++        ++ly.loops;
++        ly.seed = params_[P_REROLL] ? Hash(seed_, (uint32_t)key) : seed_;
++      }
++      ly.len = len;
++      ly.steps_per_loop = (int)(len / step + 0.5) > 0 ? (int)(len / step + 0.5) : 1;
++      // window mode: the knob picks where in the sample the loop sits (whole beats)
++      const double room = s.beats - len;
++      const int shuffle = ModParam(P_SHUFFLE, 0, 1000);
++      ly.start = (params_[P_SHUFFLE_MODE] == 1 && room > 0) ? floor(room * shuffle * 0.001 + 0.5) : 0.0;
++      ly.step = i;
++      ly.step_in_loop = i;
++      ++ly.steps;
++      ly.src = SliceSource(k, i);
++      // reverse and repeat are decided on the shared grid, so layers move together
++      const int rev = ModParam(P_REVERSE, 0, 1000);
++      ly.rev = rev > 0 && Hash01(seed_ ^ 0xA5A5u, (uint32_t)g) * 1000.0f < rev;
++      if (!rep_hold_) {
++        const double gb = g * step;
++        if (fabs(gb - floor(gb + 1e-9)) < 1e-6) {  // on the beat
++          const int ch = ModParam(P_REPEAT, 0, 1000);
++          ly.rep_active = false;
++          if (ch > 0 && Hash01(seed_ ^ 0x5A5Au, (uint32_t)(g * 7)) * 1000.0f < ch)
++            StartRepeat(ly, b - bl + i * step, k);
++        } else if (ly.rep_active && b - ly.rep_from >= 1.0 - 1e-9) {
++          ly.rep_active = false;
++        }
+       }
+-      NewStep(sa);
+-      if (!slots_[slot_].ready) return;
+       jump = true;
+     }
+-    const Slot &s = slots_[slot_];
+-    jump |= force_punch_;  // restart, slot switch: always a new grain
+-    force_punch_ = false;
+ 
+-    // beat repeat: held (gate / left push), or by chance for one beat
++    // beat repeat held (gate / left push): from the next repeat boundary
+     const bool hold = repeat_hold_ui_ || repeat_hold_gate_;
+-    if (hold && !rep_hold_) {
+-      rep_hold_ = true;
+-      StartRepeat(ceil(b / RepeatLen() - 1e-9) * RepeatLen());
+-    } else if (!hold && rep_hold_) {
++    if (hold && !rep_hold_) rep_hold_ = true;
++    if (!hold && rep_hold_) {
+       rep_hold_ = false;
+-      rep_active_ = false;
++      for (Layer &o : layers_) if (o.rep_active) { o.rep_active = false; o.punch = true; }
+       jump = true;
+     }
++    if (rep_hold_ && !ly.rep_active) {
++      const double rl = RepeatLen();
++      StartRepeat(ly, ceil(b / rl - 1e-9) * rl, k);
++    }
+ 
+     double pos_beats, left;  // left: beats of the source to the end of this slice
+     int dir = 1;
+-    if (rep_active_ && b >= rep_from_) {
+-      const double into = b - rep_from_;
+-      const int64_t k = (int64_t)floor(into / rep_len_ + 1e-9);
+-      if (k != rep_n_) { rep_n_ = k; jump = true; }
+-      const double o = beat_ - rep_from_ - k * rep_len_;
+-      pos_beats = rep_src_ + o;
+-      left = rep_len_ - o;
++    if (ly.rep_active && b >= ly.rep_from) {
++      const double into = b - ly.rep_from;
++      const int64_t n = (int64_t)floor(into / ly.rep_len + 1e-9);
++      if (n != ly.rep_n) { ly.rep_n = n; jump = true; }
++      const double o = beat_ - ly.rep_from - n * ly.rep_len;
++      pos_beats = ly.rep_src + o;
++      left = ly.rep_len - o;
+     } else {
+-      const double o = beat_ - step_abs_ * step_;  // (from -ahead, just before the slice)
+-      if (step_rev_) { pos_beats = step_src_ + step_ - o; dir = -1; }
+-      else pos_beats = step_src_ + o;
+-      left = step_ - o;
++      const double o = (bl - ahead) - i * step;  // (from -ahead, just before the slice)
++      if (ly.rev) { pos_beats = ly.src + step - o; dir = -1; }
++      else pos_beats = ly.src + o;
++      left = step - o;
+     }
+ 
+     const double fpb = s.fpb();
+-    const double len = s.frames;
+-    double target = fmod(pos_beats * fpb, len);
+-    if (target < 0) target += len;
++    const double flen = s.frames;
++    double target = fmod(pos_beats * fpb, flen);
++    if (target < 0) target += flen;
+     const float speed = (float)((bpm_ / (60.0 * sr_)) * fpb) * dir;
+-    grid_speed_ = speed;
++    ly.grid_speed = speed;
+ 
+     // continuous unless the position jumped (wrap-aware)
+-    double d = target - last_target_;
+-    if (d > len * 0.5) d -= len;
+-    if (d < -len * 0.5) d += len;
+-    last_target_ = target;
++    double d = target - ly.last_target;
++    if (d > flen * 0.5) d -= flen;
++    if (d < -flen * 0.5) d += flen;
++    ly.last_target = target;
+     if (!jump && fabs(d - speed) > 4.0 + fabs(speed) * 2.0) jump = true;
+     if (jump) {
+-      grid_ = target;
+-      stretch_.Punch(s.source(), target, dir);
++      ly.grid = target;
++      ly.st.Punch(s.source(), target, dir);
+     } else {
+-      grid_ += d;
++      ly.grid += d;
+     }
+-    fence_ = grid_ + dir * left * fpb;
+-  }
+-
+-  double RepeatLen() const {
+-    static const double kDiv[] = {0.5, 0.25, 0.125, 0.0625};
+-    const int d = params_[P_REPEAT_DIV];
+-    return kDiv[d < 0 ? 0 : d > 3 ? 3 : d];
+-  }
+-
+-  // Start repeating the material at loop beat `from`
+-  void StartRepeat(double from) {
+-    rep_len_ = RepeatLen();
+-    rep_from_ = from;
+-    rep_n_ = -1;
+-    // what the sequencer plays at `from` (forwards)
+-    const int64_t sa = (int64_t)floor(from / step_ + 1e-9);
+-    rep_src_ = (sa == step_abs_ ? step_src_ : SliceSource(sa)) + (from - sa * step_);
+-    rep_active_ = true;
+-  }
+-
+-  // The slice of the sample that loop slice `sa` plays (beats into the sample)
+-  double SliceSource(int64_t sa) const {
+-    const Slot &s = slots_[slot_];
+-    const double total = s.beats;
+-    const int total_slices = (int)(total / step_ + 0.5) > 0 ? (int)(total / step_ + 0.5) : 1;
+-    const int i = (int)(sa % (steps_per_loop_ > 0 ? steps_per_loop_ : 1));
++    ly.fence = ly.grid + dir * left * fpb;
++  }
++
++  // Start a layer repeating the material at beat `from` (on the beat_ timeline)
++  void StartRepeat(Layer &ly, double from, int k) {
++    ly.rep_len = RepeatLen();
++    ly.rep_from = from;
++    ly.rep_n = -1;
++    // what this layer plays at `from` (forwards)
++    const double step = SliceBeats();
++    const double cyc = Cycle();
++    const int64_t ci = cyc > 0 ? (int64_t)floor(from / cyc + 1e-9) : 0;
++    const double bc = from - ci * cyc;
++    const double bl = bc - floor(bc / ly.len + 1e-9) * ly.len;
++    const int i = (int)floor(bl / step + 1e-9);
++    ly.rep_src = (i == ly.step ? ly.src : SliceSource(k, i)) + (bl - i * step);
++    ly.rep_active = true;
++  }
++
++  // The slice of slot k's sample that loop slice i plays (beats into the sample)
++  double SliceSource(int k, int i) const {
++    const Layer &ly = layers_[k];
++    const Slot &s = slots_[k];
++    const double step = SliceBeats();
++    const int total = (int)(s.beats / step + 0.5) > 0 ? (int)(s.beats / step + 0.5) : 1;
+     int64_t j;
+-    const int shuffle = ModParam(P_SHUFFLE, 0, 1000);
+     if (params_[P_SHUFFLE_MODE] == 1) {
+-      j = (int64_t)floor(start_ / step_ + 0.5) + i;
++      j = (int64_t)floor(ly.start / step + 0.5) + i;
+     } else {
+       j = i;
+-      if (Hash01(loop_seed_, (uint32_t)i * 3u + 1u) * 1000.0f < shuffle)
+-        j = Hash(loop_seed_, (uint32_t)i * 3u + 2u) % (uint32_t)total_slices;
+-    }
+-    j %= total_slices;
+-    return j * step_;
+-  }
+-
+-  void NewStep(int64_t sa) {
+-    const Slot &s = slots_[slot_];
+-    loop_len_ = LoopLength();
+-    steps_per_loop_ = (int)(loop_len_ / step_ + 0.5);
+-    if (steps_per_loop_ < 1) steps_per_loop_ = 1;
+-    const int64_t la = sa / steps_per_loop_;
+-    if (la != loop_abs_) {
+-      loop_abs_ = la;
+-      ++loops_;
+-      if (params_[P_REROLL]) seed_ = Hash(seed_, (uint32_t)la);
+-      loop_seed_ = seed_;
+-    }
+-    // window mode: the knob picks where in the sample the loop sits (whole beats)
+-    const double room = s.beats - loop_len_;
+-    const int shuffle = ModParam(P_SHUFFLE, 0, 1000);
+-    start_ = (params_[P_SHUFFLE_MODE] == 1 && room > 0) ? floor(room * shuffle * 0.001 + 0.5) : 0.0;
+-    if (step_abs_ != sa) ++step_count_;
+-    step_abs_ = sa;
+-    step_in_loop_ = (int)(sa % steps_per_loop_);
+-    step_src_ = SliceSource(sa);
+-    const int rev = ModParam(P_REVERSE, 0, 1000);
+-    step_rev_ = rev > 0 && Hash01(loop_seed_ ^ 0xA5A5u, (uint32_t)sa) * 1000.0f < rev;
+-
+-    // repeat by chance: decided on each beat
+-    if (!rep_hold_) {
+-      const double b = sa * step_;  // (this slice's start)
+-      const bool on_beat = fabs(b - floor(b + 1e-9)) < 1e-6;
+-      if (on_beat) {
+-        const int ch = ModParam(P_REPEAT, 0, 1000);
+-        rep_active_ = false;
+-        if (ch > 0 && Hash01(loop_seed_ ^ 0x5A5Au, (uint32_t)(sa * 7)) * 1000.0f < ch)
+-          StartRepeat(floor(b + 1e-9));
+-      } else if (rep_active_ && b - rep_from_ >= 1.0 - 1e-9) {
+-        rep_active_ = false;
+-      }
++      const int shuffle = ModParam(P_SHUFFLE, 0, 1000);
++      if (Hash01(ly.seed, (uint32_t)i * 3u + 1u) * 1000.0f < shuffle)
++        j = Hash(ly.seed, (uint32_t)i * 3u + 2u) % (uint32_t)total;
+     }
++    j %= total;
++    return j * step;
+   }
+ 
+   // ---- output
+diff --git a/software/test/breaks/break_engine_test.cpp b/software/test/breaks/break_engine_test.cpp
+index db5fd13..30a408d 100644
+--- a/software/test/breaks/break_engine_test.cpp
++++ b/software/test/breaks/break_engine_test.cpp
+@@ -519,6 +519,73 @@ static void TestTransport() {
+   CHECK(r2.L.back() == 0);
+ }
+ 
++static void TestLayers() {
++  // two layers: the sum of each on its own (levels at full, nothing limiting)
++  auto solo = [](int which) {
++    EngineRig r({Clicks(120, 4), Clicks(120, 2)});
++    r.Set(P_LAYER, 1);
++    r.Set(P_SWITCH, 2);
++    if (which != 0) r.e.Apply({CMD_TOGGLE, 0, 0});   // A starts on: turn it off
++    if (which != 1) r.Set(P_LEVEL_B, 0);
++    r.Run(48000 * 2);
++    return r.L;
++  };
++  EngineRig both({Clicks(120, 4), Clicks(120, 2)});
++  both.Set(P_LAYER, 1);
++  both.Run(48000 * 2);
++  CHECK(both.e.layer_on(0) && both.e.layer_on(1));  // loaded slots join in layer mode
++  const auto a = solo(0), b = solo(1);
++  double err = 0;
++  for (size_t i = 200; i < a.size(); ++i) err = std::max(err, std::fabs((double)both.L[i] - a[i] - b[i]));
++  CHECK(err <= 2.0);
++  // each keeps its own length: B (2 beats) comes round twice in A's 4
++  CHECK_NEAR(both.e.loop_length(0), 4.0, 1e-9);
++  CHECK_NEAR(both.e.loop_length(1), 2.0, 1e-9);
++  CHECK(both.e.stretcher(1).punches() > both.e.stretcher(0).punches() - 1);
++  double hb = both.e.head(1);
++  both.Run(48000);  // one more second: two beats, B is back where it was
++  const double dh = std::fmod(both.e.head(1) - hb + 48000.0 * 1.5, 48000.0) - 24000.0;
++  CHECK(std::fabs(dh) < 4.0);
++
++  // a cycle (Length 2 beats): A restarts every 2 beats too
++  EngineRig cyc({Clicks(120, 4), Clicks(120, 2)});
++  cyc.Set(P_LAYER, 1);
++  cyc.Set(P_LENGTH, 8);
++  cyc.Run(48000 * 2);
++  CHECK_NEAR(cyc.e.loop_length(0), 2.0, 1e-9);
++  auto on = Onsets(cyc.L, 5000);  // A's beats 1 and 2 only (B's clicks are quieter)
++  int late = 0;
++  for (uint32_t o : on) late += o % 48000 > 24000 + 200;
++  CHECK(late == 0);
++
++  // mutes wait for the bar (Switch: next bar)
++  EngineRig m({Clicks(120, 4), Clicks(120, 4)});
++  m.Set(P_LAYER, 1);
++  m.Run(30000);
++  m.e.Apply({CMD_TOGGLE, 0, 1});
++  CHECK(m.e.layer_on(1) && m.e.toggle_pending(1));
++  m.Run(96000 - 30000 - 2000);
++  CHECK(m.e.layer_on(1));
++  m.Run(4000);
++  CHECK(!m.e.layer_on(1) && !m.e.toggle_pending(1));
++  CHECK(m.e.slot() == 1);  // the focus follows the last slot touched
++
++  // shared grid: reverse hits every layer on the same slices
++  EngineRig rv({Clicks(120, 4), Clicks(120, 4)});
++  rv.Set(P_LAYER, 1);
++  rv.Set(P_REVERSE, 500);
++  bool same = true;
++  for (int i = 0; i < 16; ++i) {
++    rv.Run(12000);
++    same &= rv.e.reversed(0) == rv.e.reversed(1);
++  }
++  CHECK(same);
++
++  // back to switch mode: the focus slot plays on its own
++  m.Set(P_LAYER, 0);
++  CHECK(m.e.layer_on(1) && !m.e.layer_on(0));
++}
++
+ int main() {
+   TestKeyframes();
+   TestKeyframeCount();
+@@ -537,6 +604,7 @@ int main() {
+   TestLimiterAndLevels();
+   TestRepeatAndReverse();
+   TestTransport();
++  TestLayers();
+   if (failures) std::printf("%d FAILED\n", failures);
+   else std::printf("all passed\n");
+   return failures ? 1 : 0;
