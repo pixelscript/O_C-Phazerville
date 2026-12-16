@@ -196,8 +196,28 @@ struct Command {
 struct Mods {
   int32_t add[P_MOD_COUNT] = {};
   int32_t level_add[kSlots] = {};
+  int32_t repeat_div_add = 0;  // steps added to P_REPEAT_DIV
   int8_t slot = -1;
 };
+
+// An LFO, -1..+1 at `phase` (0..1) of cycle `cycle`
+enum LfoShape : uint8_t { LFO_SINE, LFO_TRI, LFO_SAW_UP, LFO_SAW_DOWN, LFO_SQUARE, LFO_RANDOM, LFO_SHAPES };
+inline float Lfo(int shape, double phase, int64_t cycle) {
+  const float p = (float)(phase - floor(phase));
+  switch (shape) {
+    case LFO_TRI: return p < 0.5f ? 4.0f * p - 1.0f : 3.0f - 4.0f * p;
+    case LFO_SAW_UP: return 2.0f * p - 1.0f;
+    case LFO_SAW_DOWN: return 1.0f - 2.0f * p;
+    case LFO_SQUARE: return p < 0.5f ? 1.0f : -1.0f;
+    case LFO_RANDOM: {
+      // a new value each cycle (sample and hold)
+      uint32_t h = (uint32_t)cycle * 0x9E3779B1u + 0x7F4A7C15u;
+      h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13;
+      return (h >> 8) * (2.0f / 16777216.0f) - 1.0f;
+    }
+    default: return sinf(6.2831853f * p);
+  }
+}
 
 class BreakEngine {
 public:
@@ -445,6 +465,7 @@ private:
     // beat repeat
     bool rep_active = false;
     double rep_from = 0, rep_src = 0, rep_len = 0.25;
+    double rep_begin = 0;       // where it started (rep_from moves when the size changes)
     int64_t rep_n = -1;
     // reader
     double grid = 0;            // unwrapped read position, frames
@@ -649,7 +670,7 @@ private:
 
   double RepeatLen() const {
     static const double kDiv[] = {0.5, 0.25, 0.125, 0.0625};
-    const int d = params_[P_REPEAT_DIV];
+    const int d = params_[P_REPEAT_DIV] + mods_.repeat_div_add;
     return kDiv[d < 0 ? 0 : d > 3 ? 3 : d];
   }
 
@@ -718,7 +739,7 @@ private:
           ly.rep_active = false;
           if (ch > 0 && Hash01(seed_ ^ 0x5A5Au, (uint32_t)(g * 7)) * 1000.0f < ch)
             StartRepeat(ly, b - bl + i * step, k);
-        } else if (ly.rep_active && b - ly.rep_from >= 1.0 - 1e-9) {
+        } else if (ly.rep_active && b - ly.rep_begin >= 1.0 - 1e-9) {
           ly.rep_active = false;
         }
       }
@@ -741,9 +762,18 @@ private:
     double pos_beats, left;  // left: beats of the source to the end of this slice
     int dir = 1;
     if (ly.rep_active && b >= ly.rep_from) {
-      const double into = b - ly.rep_from;
-      const int64_t n = (int64_t)floor(into / ly.rep_len + 1e-9);
-      if (n != ly.rep_n) { ly.rep_n = n; jump = true; }
+      int64_t n = (int64_t)floor((b - ly.rep_from) / ly.rep_len + 1e-9);
+      if (n != ly.rep_n) {
+        // a new repetition: take up a changed size (CV, the LFO) from here
+        const double nl = RepeatLen();
+        if (n > 0 && fabs(nl - ly.rep_len) > 1e-9) {
+          ly.rep_from += n * ly.rep_len;
+          ly.rep_len = nl;
+          n = 0;
+        }
+        ly.rep_n = n;
+        jump = true;
+      }
       const double o = beat_ - ly.rep_from - n * ly.rep_len;
       pos_beats = ly.rep_src + o;
       left = ly.rep_len - o;
@@ -779,7 +809,7 @@ private:
   // Start a layer repeating the material at beat `from` (on the beat_ timeline)
   void StartRepeat(Layer &ly, double from, int k) {
     ly.rep_len = RepeatLen();
-    ly.rep_from = from;
+    ly.rep_from = ly.rep_begin = from;
     ly.rep_n = -1;
     // what this layer plays at `from` (forwards)
     const double step = SliceBeats();

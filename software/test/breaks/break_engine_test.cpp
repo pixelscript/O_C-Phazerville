@@ -608,6 +608,58 @@ static void TestLayers() {
   CHECK(m.e.layer_on(1) && !m.e.layer_on(0));
 }
 
+static void TestRepeatSizeMod() {
+  // held repeat at 1/16 (6000 frames): halve it by modulation, and the repeats
+  // shorten from the next repeat boundary
+  EngineRig rig({Clicks(120, 4)});
+  rig.Run(24000 * 2);
+  rig.e.Apply({CMD_REPEAT_HOLD, 0, 1});
+  rig.Run(6000 * 3);
+  const uint32_t p0 = rig.e.stretcher().punches();
+  rig.Run(6000 * 4);
+  CHECK_NEAR((double)(rig.e.stretcher().punches() - p0), 4.0, 1.0);  // 1 punch / 6000 frames
+  Mods m;
+  m.repeat_div_add = 1;  // 1/16 -> 1/32
+  rig.e.SetMods(m);
+  rig.Run(6000);         // (takes effect at the next boundary)
+  const uint32_t p1 = rig.e.stretcher().punches();
+  rig.Run(6000 * 4);
+  CHECK_NEAR((double)(rig.e.stretcher().punches() - p1), 8.0, 1.0);  // 1 punch / 3000 frames
+  CHECK(rig.e.repeating());
+  // and the repeated slice is 3000 frames now: the output repeats every 3000
+  const size_t base = rig.L.size() - 12000;
+  double err = 0;
+  for (uint32_t i = 200; i < 2800; ++i) err = std::max(err, std::fabs((double)rig.L[base + i] - rig.L[base + 3000 + i]));
+  CHECK(err < 2.0);
+  // clamped to the range: far past 1/64 is 1/64
+  m.repeat_div_add = 9;
+  rig.e.SetMods(m);
+  rig.Run(6000);
+  const uint32_t p2 = rig.e.stretcher().punches();
+  rig.Run(6000 * 2);
+  CHECK_NEAR((double)(rig.e.stretcher().punches() - p2), 8.0, 1.0);  // 1/64: 1500 frames
+}
+
+static void TestLfoShapes() {
+  CHECK_NEAR(Lfo(LFO_SINE, 0.25, 0), 1.0, 1e-6);
+  CHECK_NEAR(Lfo(LFO_SINE, 0.75, 0), -1.0, 1e-6);
+  CHECK_NEAR(Lfo(LFO_TRI, 0.0, 0), -1.0, 1e-6);
+  CHECK_NEAR(Lfo(LFO_TRI, 0.5, 0), 1.0, 1e-6);
+  CHECK_NEAR(Lfo(LFO_SAW_UP, 0.75, 0), 0.5, 1e-6);
+  CHECK_NEAR(Lfo(LFO_SAW_DOWN, 0.75, 0), -0.5, 1e-6);
+  CHECK(Lfo(LFO_SQUARE, 0.2, 0) == 1.0f && Lfo(LFO_SQUARE, 0.7, 0) == -1.0f);
+  CHECK_NEAR(Lfo(LFO_SAW_UP, 3.75, 3), 0.5, 1e-6);  // phase wraps
+  // random: steady through a cycle, new the next, always in range
+  CHECK(Lfo(LFO_RANDOM, 0.1, 5) == Lfo(LFO_RANDOM, 0.9, 5));
+  int differ = 0;
+  for (int c = 0; c < 32; ++c) {
+    const float v = Lfo(LFO_RANDOM, 0.5, c);
+    CHECK(v >= -1.0f && v <= 1.0f);
+    differ += v != Lfo(LFO_RANDOM, 0.5, c + 1);
+  }
+  CHECK(differ > 28);
+}
+
 int main() {
   TestKeyframes();
   TestKeyframeCount();
@@ -628,6 +680,8 @@ int main() {
   TestRepeatAndReverse();
   TestTransport();
   TestLayers();
+  TestRepeatSizeMod();
+  TestLfoShapes();
   if (failures) std::printf("%d FAILED\n", failures);
   else std::printf("all passed\n");
   return failures ? 1 : 0;

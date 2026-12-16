@@ -53,11 +53,18 @@ public:
   // ---- CV: every modulatable value has its own box (a source and an amount)
   enum CvDest : uint8_t {
     CVD_VOLUME, CVD_SHUFFLE, CVD_REPEAT, CVD_REVERSE, CVD_FILTER, CVD_BITS, CVD_RATE, CVD_COMP,
-    CVD_SLOT, CVD_LEVEL_A, CVD_LEVEL_B, CVD_LEVEL_X, CVD_LEVEL_Y, CVD_COUNT
+    CVD_SLOT, CVD_LEVEL_A, CVD_LEVEL_B, CVD_LEVEL_X, CVD_LEVEL_Y, CVD_REPEAT_DIV, CVD_COUNT
   };
-  struct CvAssign { int8_t src; int16_t amt; };  // src 0 = none; amt -500..+500 %
+  struct CvAssign { int8_t src; int16_t amt; };  // src 0 none, 1-8 CV, 9 LFO; amt -500..+500 %
   CvAssign cv_[CVD_COUNT];
-  volatile float cv_volts_[kCvIns] = {};
+  static constexpr int kSrcLfo = kCvIns + 1;
+  volatile float cv_volts_[kCvIns + 1] = {};  // (the last: the LFO, as -5..+5 V)
+
+  // ---- the LFO: a mod source synced to the loop
+  static constexpr int kLfoRates = 8;
+  static constexpr float kLfoBeats[kLfoRates] = {0.25f, 0.5f, 1, 2, 4, 8, 16, 32};
+  int lfo_rate_ = 4;       // index: 1 bar
+  int lfo_shape_ = breaks::LFO_SINE;
 
   // ---- gate inputs TR1-4: each has a job
   enum TrJob : uint8_t { TR_OFF, TR_LOOP, TR_CLOCK, TR_REPEAT, TR_NEXT, TR_RANDOM, TR_JOB_COUNT };
@@ -66,7 +73,7 @@ public:
   // ---- FX page rows
   enum FxRow : uint8_t {
     FX_VOLUME, FX_SHUFFLE, FX_REPEAT, FX_REPEAT_DIV, FX_REVERSE, FX_FILTER, FX_BITS, FX_RATE, FX_COMP,
-    FX_SLOT, FX_LEVEL_A, FX_LEVEL_B, FX_LEVEL_X, FX_LEVEL_Y, FX_ROWS
+    FX_SLOT, FX_LEVEL_A, FX_LEVEL_B, FX_LEVEL_X, FX_LEVEL_Y, FX_LFO_RATE, FX_LFO_SHAPE, FX_ROWS
   };
 
   // ---- settings page rows
@@ -212,6 +219,7 @@ public:
     f.printf("port %d\nnormalise %d\nmono %d\ntrim %d\n", clock_port_, normalise_ ? 1 : 0, mono_ ? 1 : 0,
              trim_bars_ ? 1 : 0);
     f.printf("tr %d %d %d %d\n", tr_job_[0], tr_job_[1], tr_job_[2], tr_job_[3]);
+    f.printf("lfo %d %d\n", lfo_rate_, lfo_shape_);
     f.print("cv");
     for (int d = 0; d < CVD_COUNT; ++d) f.printf(" %d %d", cv_[d].src, cv_[d].amt);
     f.print("\n");
@@ -243,6 +251,9 @@ public:
         mono_ = a != 0;
       } else if (sscanf(line, "trim %d", &a) == 1) {
         trim_bars_ = a != 0;
+      } else if (sscanf(line, "lfo %d %d", &a, &b) == 2) {
+        lfo_rate_ = constrain(a, 0, kLfoRates - 1);
+        lfo_shape_ = constrain(b, 0, (int)breaks::LFO_SHAPES - 1);
       } else if (sscanf(line, "tr %d %d %d %d", &a, &b, &c, &d) == 4) {
         const int jobs[4] = {a, b, c, d};
         for (int i = 0; i < 4; ++i) tr_job_[i] = constrain(jobs[i], 0, (int)TR_JOB_COUNT - 1);
@@ -251,7 +262,7 @@ public:
         for (int k = 0; k < CVD_COUNT; ++k) {
           int src, amt, used = 0;
           if (sscanf(q, " %d %d%n", &src, &amt, &used) != 2) break;
-          cv_[k] = CvAssign{(int8_t)constrain(src, 0, kCvIns), (int16_t)constrain(amt, -500, 500)};
+          cv_[k] = CvAssign{(int8_t)constrain(src, 0, kSrcLfo), (int16_t)constrain(amt, -500, 500)};
           q += used;
         }
       } else if (sscanf(line, "slot %d %n", &a, &b) == 1 && a >= 0 && a < kSlots) {
@@ -304,7 +315,7 @@ public:
     if (dest >= 0) {
       const CvAssign &a = cv_[dest];
       if (a.src) {
-        graphics.drawBitmap8(kBoxX, y, 8, PARAM_MAP_ICONS + 8 * a.src);
+        graphics.drawBitmap8(kBoxX, y, 8, a.src == kSrcLfo ? kLfoIcon : PARAM_MAP_ICONS + 8 * a.src);
         const float v = cv_volts_[a.src - 1] * a.amt * 0.01f;
         const int h = constrain((int)lroundf(v * 4.0f), -9, 9);
         if (h) graphics.drawLine(kBoxX + 7, y + 4, kBoxX + 7, y + 4 - h);
@@ -318,19 +329,22 @@ public:
 
   static int Pct(int32_t v) { return (int)((v + 5) / 10); }
 
+  // "L", in PARAM_MAP_ICONS' style, for a box the LFO drives
+  static constexpr uint8_t kLfoIcon[8] = {0x00, 0x00, 0x00, 0x3e, 0x20, 0x20, 0x00, 0x00};
+
   // ---- FX page
   static int FxParam(int row) {
     static const int8_t map[FX_ROWS] = {
       breaks::P_VOLUME, breaks::P_SHUFFLE, breaks::P_REPEAT, breaks::P_REPEAT_DIV, breaks::P_REVERSE,
       breaks::P_FILTER, breaks::P_BITS, breaks::P_RATE, breaks::P_COMP, -1,
-      breaks::P_LEVEL_A, breaks::P_LEVEL_B, breaks::P_LEVEL_X, breaks::P_LEVEL_Y
+      breaks::P_LEVEL_A, breaks::P_LEVEL_B, breaks::P_LEVEL_X, breaks::P_LEVEL_Y, -1, -1
     };
     return map[row];
   }
   static int FxDest(int row) {
     static const int8_t map[FX_ROWS] = {
-      CVD_VOLUME, CVD_SHUFFLE, CVD_REPEAT, -1, CVD_REVERSE, CVD_FILTER, CVD_BITS, CVD_RATE, CVD_COMP, CVD_SLOT,
-      CVD_LEVEL_A, CVD_LEVEL_B, CVD_LEVEL_X, CVD_LEVEL_Y
+      CVD_VOLUME, CVD_SHUFFLE, CVD_REPEAT, CVD_REPEAT_DIV, CVD_REVERSE, CVD_FILTER, CVD_BITS, CVD_RATE, CVD_COMP,
+      CVD_SLOT, CVD_LEVEL_A, CVD_LEVEL_B, CVD_LEVEL_X, CVD_LEVEL_Y, -1, -1
     };
     return map[row];
   }
@@ -360,7 +374,7 @@ public:
         a.amt = (int16_t)constrain(a.amt + (delta > 0 ? step : -step), -500, 500);
       }
     } else {
-      a.src = (int8_t)constrain(a.src + delta, 0, kCvIns);
+      a.src = (int8_t)constrain(a.src + delta, 0, kSrcLfo);
     }
     MarkDirty();
   }
@@ -368,6 +382,15 @@ public:
   int CursorBox() const {
     if (page_ == PAGE_FX && fx_col_ == 1) return FxDest(fx_row_);
     return -1;
+  }
+
+  static const char *LfoRateName(int r) {
+    static const char *const n[kLfoRates] = {"1/16", "1/8", "1/4", "1/2", "1 bar", "2 bars", "4 bars", "8 bars"};
+    return n[constrain(r, 0, kLfoRates - 1)];
+  }
+  static const char *LfoShapeName(int s) {
+    static const char *const n[breaks::LFO_SHAPES] = {"sine", "triangle", "saw up", "saw down", "square", "random"};
+    return n[constrain(s, 0, (int)breaks::LFO_SHAPES - 1)];
   }
 
   static const char *RepeatName(int d) {
@@ -378,7 +401,7 @@ public:
   void DrawFxPage() const {
     static const char *const labels[FX_ROWS] = {
       "Volume", "Shuffle", "Repeat", "Rpt size", "Reverse", "Filter", "Bits", "Rate", "Comp", "Slot",
-      "Level A", "Level B", "Level X", "Level Y"
+      "Level A", "Level B", "Level X", "Level Y", "LFO rate", "LFO shape"
     };
     char buf[12];
     for (int r = 0; r < 5; ++r) {
@@ -387,7 +410,9 @@ public:
       const int sel = i == fx_row_ ? fx_col_ : -1;
       const int p = FxParam(i);
       switch (i) {
-        case FX_REPEAT_DIV: DrawModRow(r, labels[i], RepeatName(p_[p]), -1, -1, sel); break;
+        case FX_REPEAT_DIV: DrawModRow(r, labels[i], RepeatName(p_[p]), -1, FxDest(i), sel); break;
+        case FX_LFO_RATE: DrawModRow(r, labels[i], LfoRateName(lfo_rate_), -1, -1, sel); break;
+        case FX_LFO_SHAPE: DrawModRow(r, labels[i], LfoShapeName(lfo_shape_), -1, -1, sel); break;
         case FX_FILTER: {
           const int f = p_[breaks::P_FILTER];
           if (f > -20 && f < 20) snprintf(buf, sizeof(buf), "off");
@@ -416,6 +441,12 @@ public:
       SelectSlot(constrain((deck_ ? deck_->engine().slot() : 0) + delta, 0, kSlots - 1));
     } else if (fx_row_ == FX_REPEAT_DIV) {
       SetParam(p, constrain(p_[p] + delta, 0, 3));
+    } else if (fx_row_ == FX_LFO_RATE) {
+      lfo_rate_ = constrain(lfo_rate_ + delta, 0, kLfoRates - 1);
+      MarkDirty();
+    } else if (fx_row_ == FX_LFO_SHAPE) {
+      lfo_shape_ = constrain(lfo_shape_ + delta, 0, (int)breaks::LFO_SHAPES - 1);
+      MarkDirty();
     } else if (fx_row_ == FX_FILTER) {
       SetParam(p, constrain(p_[p] + delta * 20, -1000, 1000));
     } else {
@@ -427,7 +458,7 @@ public:
   static const char *CvDestName(int d) {
     static const char *const n[CVD_COUNT] = {
       "Volume", "Shuffle", "Repeat", "Reverse", "Filter", "Bits", "Rate", "Comp", "Slot",
-      "Level A", "Level B", "Level X", "Level Y"
+      "Level A", "Level B", "Level X", "Level Y", "Rpt size"
     };
     return n[d];
   }
@@ -435,11 +466,15 @@ public:
   void DrawCvPage() const {
     for (int r = 0; r < 5; ++r) {
       const int i = cv_scroll_ + r;
-      if (i >= kCvIns) break;
+      if (i > kCvIns) break;
       const int y = 13 + r * 10;
       graphics.setPrintPos(2, y);
-      graphics.print("CV");
-      graphics.print(i + 1);
+      if (i == kCvIns) {
+        graphics.print("LFO");
+      } else {
+        graphics.print("CV");
+        graphics.print(i + 1);
+      }
       const int v = constrain((int)lroundf(cv_volts_[i] * 2.0f), -10, 10);
       graphics.drawVLine(31, y, 7);
       if (v > 0) graphics.drawRect(32, y + 2, v, 3);
@@ -455,7 +490,7 @@ public:
         if (count > 1) { graphics.print(" +"); graphics.print(count - 1); }
       }
     }
-    if (cv_scroll_ + 5 < kCvIns) MoreBelow();
+    if (cv_scroll_ + 5 < kCvIns + 1) MoreBelow();
   }
 
   // ---- SD page
@@ -700,7 +735,8 @@ public:
     if (amt_edit_ && box >= 0) {
       const CvAssign &a = cv_[box];
       char buf[20];
-      snprintf(buf, sizeof(buf), "CV%d  %+d%%", a.src, a.amt);
+      if (a.src == kSrcLfo) snprintf(buf, sizeof(buf), "LFO  %+d%%", a.amt);
+      else snprintf(buf, sizeof(buf), "CV%d  %+d%%", a.src, a.amt);
       graphics.setPrintPos(64 - (int)strlen(buf) * 3, 1);
       graphics.print(buf);
       graphics.invertRect(0, 0, 128, 10);
@@ -815,14 +851,15 @@ public:
     if (!deck_) return;
     const breaks::BreakEngine &e = deck_->engine();
     // the two knobs: volume and shuffle
+    // (left encoder: shuffle; right: volume)
     graphics.setPrintPos(1, 56);
-    graphics.print("V");
-    graphics.drawFrame(8, 57, 22, 6);
-    graphics.drawRect(9, 58, Pct(p_[breaks::P_VOLUME]) * 20 / 100, 4);
-    graphics.setPrintPos(34, 56);
     graphics.print(p_[breaks::P_SHUFFLE_MODE] ? "W" : "S");
+    graphics.drawFrame(8, 57, 22, 6);
+    graphics.drawRect(9, 58, Pct(p_[breaks::P_SHUFFLE]) * 20 / 100, 4);
+    graphics.setPrintPos(34, 56);
+    graphics.print("V");
     graphics.drawFrame(41, 57, 22, 6);
-    graphics.drawRect(42, 58, Pct(p_[breaks::P_SHUFFLE]) * 20 / 100, 4);
+    graphics.drawRect(42, 58, Pct(p_[breaks::P_VOLUME]) * 20 / 100, 4);
     // what's happening
     graphics.setPrintPos(67, 56);
     if (e.repeating()) graphics.print("RPT");
@@ -870,10 +907,16 @@ public:
   void ProcessCv(OC::IOFrame *io) {
     const auto &pv = io->cv.pitch_values;
     breaks::Mods m;
-    float volts[kCvIns];
+    float volts[kCvIns + 1];
     for (int i = 0; i < kCvIns; ++i) {
       volts[i] = Volts(pv[i], 0.03f);
       cv_volts_[i] = volts[i];
+    }
+    // the LFO, synced to the loop (it restarts with it), as -5..+5 V
+    {
+      const double cyc = deck_->engine().beat() / kLfoBeats[lfo_rate_];
+      volts[kCvIns] = 5.0f * breaks::Lfo(lfo_shape_, cyc, (int64_t)floor(cyc));
+      cv_volts_[kCvIns] = volts[kCvIns];
     }
     // 5 V = the whole range (filter: -5 .. +5 V sweeps it)
     for (int d = CVD_VOLUME; d <= CVD_COMP; ++d) {
@@ -884,6 +927,11 @@ public:
     for (int k = 0; k < kSlots; ++k) {
       const CvAssign a = cv_[CVD_LEVEL_A + k];
       if (a.src) m.level_add[k] = (int32_t)(volts[a.src - 1] * a.amt * 0.01f * 200.0f);
+    }
+    // repeat size: 5 V x 100 % = the whole range (1/8 .. 1/64), up or down
+    if (cv_[CVD_REPEAT_DIV].src) {
+      const CvAssign a = cv_[CVD_REPEAT_DIV];
+      m.repeat_div_add = (int32_t)lroundf(volts[a.src - 1] * a.amt * 0.01f * (3.0f / 5.0f));
     }
     // slot: 0 .. 5 V picks A .. Y
     if (cv_[CVD_SLOT].src) {
@@ -1007,6 +1055,8 @@ constexpr const char *AppBreaks::kBootNames[];
 constexpr int AppBreaks::kLengths[];
 constexpr int AppBreaks::kGrains[];
 constexpr int AppBreaks::kPpqns[];
+constexpr float AppBreaks::kLfoBeats[];
+constexpr uint8_t AppBreaks::kLfoIcon[];
 
 FLASHMEM void AppBreaks::Init() {
   ResetParams();
@@ -1028,6 +1078,12 @@ FLASHMEM void AppBreaks::HandleAppEvent(OC::AppEvent event) {
 }
 
 void AppBreaks::Loop() {
+  // a held repeat ends when the button is up, release event or not (turning the
+  // encoder while it's held makes the UI swallow the release)
+  if (l_held_ && !OC::ui.read_immediate(OC::CONTROL_BUTTON_L)) {
+    l_held_ = false;
+    Post(breaks::CMD_REPEAT_HOLD, 0, 0);
+  }
   if (deck_) {
     const bool was_busy = files_.busy();
     files_.Step();
@@ -1146,11 +1202,14 @@ FLASHMEM void AppBreaks::HandleEncoderEvent(const UI::Event &event) {
   const bool left = event.control == OC::CONTROL_ENCODER_L;
   switch (page_) {
     case PAGE_MAIN:
-      if (left) {
+      // right: volume (the same side as Tape's level); left: shuffle
+      if (!left) {
         SetParam(breaks::P_VOLUME, constrain(p_[breaks::P_VOLUME] + event.value * 20, 0, 1000));
         snprintf(toast_buf_, sizeof(toast_buf_), "VOL %d%%", Pct(p_[breaks::P_VOLUME]));
       } else {
-        SetParam(breaks::P_SHUFFLE, constrain(p_[breaks::P_SHUFFLE] + event.value * 20, 0, 1000));
+        // turned while held for a repeat: the UI sends 10x steps then; undo that
+        const int v = (l_held_ && (event.value >= 10 || event.value <= -10)) ? event.value / 10 : event.value;
+        SetParam(breaks::P_SHUFFLE, constrain(p_[breaks::P_SHUFFLE] + v * 20, 0, 1000));
         snprintf(toast_buf_, sizeof(toast_buf_), "%s %d%%", p_[breaks::P_SHUFFLE_MODE] ? "WINDOW" : "SHUFFLE",
                  Pct(p_[breaks::P_SHUFFLE]));
       }
@@ -1165,7 +1224,7 @@ FLASHMEM void AppBreaks::HandleEncoderEvent(const UI::Event &event) {
       }
       break;
     case PAGE_CV:
-      cv_scroll_ = constrain(cv_scroll_ + event.value, 0, kCvIns - 5);
+      cv_scroll_ = constrain(cv_scroll_ + event.value, 0, kCvIns + 1 - 5);
       break;
     case PAGE_SD:
       SdScroll(event.value);

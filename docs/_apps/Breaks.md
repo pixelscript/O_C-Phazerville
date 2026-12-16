@@ -85,8 +85,8 @@ Loading over a slot, or emptying it (Z + slot), frees its memory first.
 | **A / B / X / Y** | Play that slot (from the next bar: Settings › Switch). In **layer** mode: mute / unmute it, on the same timing. |
 | **Hold A / B / X / Y** | Browse the SD card for a sample for that slot. |
 | **Z** held + **A/B/X/Y** | Empty that slot. |
-| **Left encoder** | **Volume**. |
-| **Right encoder** | **Shuffle**. |
+| **Left encoder** | **Shuffle** (you can turn it while holding a repeat). |
+| **Right encoder** | **Volume** (the same side as Tape's level). |
 | **Left push** (hold) | **Beat repeat** while held. |
 | **Z** held + **left push** | **Reroll**: a new shuffle. |
 | **Z** (tap) | Back to the top of the loop. |
@@ -107,7 +107,7 @@ last pressed) with the **playhead**. The
 ticks under it are beats (taller on each bar), and the line under those is
 the **loop window**.
 
-At the bottom: **V**olume, **S**huffle (**W** in window mode), and the sample's
+At the bottom: **S**huffle (**W** in window mode), **V**olume, and the sample's
 name, or **RPT** / **REV** while a beat repeats or a slice plays backwards. A
 small block at the far right means the output limiter is working.
 
@@ -180,9 +180,9 @@ early so the hit lands on time.
 | Row | What it does |
 | --- | --- |
 | **Volume** | Output level. |
-| **Shuffle** | As the right encoder. |
+| **Shuffle** | As the left encoder. |
 | **Repeat** | Chance that a beat **repeats** its first part. |
-| **Rpt size** | What repeats: 1/8, 1/16, 1/32 or 1/64 note. Also the size for the left push and the repeat gate. |
+| **Rpt size** | What repeats: 1/8, 1/16, 1/32 or 1/64 note. Also the size for the left push and the repeat gate. Its CV box moves it up or down (5 V × 100 % = the whole range); a new size takes over at the next repeat, so a held repeat can sweep from 1/8 down to 1/64. |
 | **Reverse** | Chance that a slice plays **backwards**. |
 | **Filter** | DJ filter: left of centre is low pass, right is high pass. |
 | **Bits** | Bit crush, down to 3 bits. |
@@ -190,6 +190,8 @@ early so the hit lands on time.
 | **Comp** | Compressor: more is a lower threshold (4:1, auto make-up, stereo-linked). |
 | **Slot** | The slot playing (layer mode: the one the screen follows). Its CV box picks a slot by voltage (0-5 V: A … Y). |
 | **Level A … Y** | Each slot's level, mostly for layer mode. |
+| **LFO rate** | The LFO's cycle: 1/16 note to 8 bars. |
+| **LFO shape** | sine, triangle, saw up, saw down, square, random (a new value each cycle). |
 
 A held repeat (left push, or a gate) starts on the next repeat-size boundary
 and repeats from there until you let go; then the loop carries on where it
@@ -201,6 +203,13 @@ Each FX row has a **CV box**, as in Phazerville: move the cursor right onto
 it, turn the right encoder to pick an input (CV1-8), and **right push** to set
 its amount (-500 … +500 %) in the header. 5 V × 100 % is the whole range of
 the value. The **CV** page shows what each input is doing.
+
+After CV8 the source list has the **LFO** (**L** in the box). It's synced
+to the loop: it restarts with the loop trigger and follows the clock, so a
+1-bar LFO always starts on the downbeat. It swings -5 … +5 V, so at 100 % it
+sweeps a value's whole range both ways. Rate and shape are the last two rows
+of the FX page. Point it at **Rpt size** for repeats that tighten and loosen
+on their own, or at Filter, Shuffle or a slot's level.
 
 **Gate inputs** TR1-4 each have a job (Settings › TR1-4): *loop trig*,
 *clock*, *repeat* (while high), *next slot*, *rand slot*, or *off*. Defaults:
