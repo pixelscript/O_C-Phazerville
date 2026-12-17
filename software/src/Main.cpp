@@ -186,8 +186,11 @@ void FASTRUN CORE_timer_ISR() {
   OC_DEBUG_RESET_CYCLES(OC::CORE::ticks, 16384, OC::DEBUG::ISR_cycles);
 }
 
+volatile uint16_t OC::CORE::process_tick = 0;
+
 void OC::CORE::Process(const uint16_t tick) {
   if (app_isr_enabled) {
+    process_tick = tick;
     OC::app_switcher.Process(&io_frames[tick & (IO_BUFFER_SIZE-1)]);
   }
 }
@@ -1010,11 +1013,16 @@ FLASHMEM __attribute__((noinline)) void loop() {
     // -- Process MIDI
     //HS::midi_timeout = 0;
     // top-level MIDI-to-CV handling - alters frame outputs
+#ifndef STANDALONE_FIRMWARE
+    // (standalone apps read MIDI themselves; a second reader would steal clock ticks)
     HS::ProcessMIDI(usbMIDI);
 #if defined(ARDUINO_TEENSY41)
     HS::ProcessMIDI(usbHostMIDI[0]);
     HS::ProcessMIDI(usbHostMIDI[1]);
     if (MIDI_Uses_Serial8) HS::ProcessMIDI(MIDI1);
+#endif
+#endif
+#if defined(ARDUINO_TEENSY41)
     thisUSB.Task();
 #ifdef USB_GAMEPAD
     // gamepad is a lot like midi, too

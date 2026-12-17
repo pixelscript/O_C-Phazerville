@@ -49,7 +49,7 @@ public:
     __atomic_fetch_or(&pending_actions_, mask, __ATOMIC_RELAXED);
   }
 
-  // MIDI realtime messages; core ISR only
+  // MIDI realtime messages; MIDI timer only (single producer)
   enum ClockMsg : uint8_t { CLOCK_TICK, CLOCK_START, CLOCK_CONTINUE, CLOCK_STOP };
   void ClockEvent(ClockMsg msg) {
     const uint32_t head = ev_head_;

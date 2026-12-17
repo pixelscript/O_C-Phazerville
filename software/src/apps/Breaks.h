@@ -965,13 +965,19 @@ public:
   // ---- MIDI realtime messages, read in the core ISR
   void OnMidiRealtime(uint8_t type) {
     switch (type) {
-      case 0xF8: deck_->ClockEvent(AudioBreakDeck::MIDI_TICK); break;
-      case 0xFA: deck_->ClockEvent(AudioBreakDeck::MIDI_START); break;
-      case 0xFB: deck_->ClockEvent(AudioBreakDeck::MIDI_CONTINUE); break;
-      case 0xFC: deck_->ClockEvent(AudioBreakDeck::MIDI_STOP); break;
+      case 0xF8: deck_->ClockEvent(AudioBreakDeck::MIDI_TICK, micros()); break;
+      case 0xFA: deck_->ClockEvent(AudioBreakDeck::MIDI_START, micros()); break;
+      case 0xFB: deck_->ClockEvent(AudioBreakDeck::MIDI_CONTINUE, micros()); break;
+      case 0xFC: deck_->ClockEvent(AudioBreakDeck::MIDI_STOP, micros()); break;
       default: break;
     }
   }
+  // MIDI is read on its own timer, ahead of the audio ISR, so ticks are
+  // stamped when they arrive (app Process now runs from the main loop)
+  IntervalTimer midi_timer_;
+  static AppBreaks *midi_app_;
+  static void MidiTimerISR() { if (midi_app_) midi_app_->ReadMidi(); }
+
   void ReadMidi() {
     const int src = clock_port_;
     if (MIDI_Uses_Serial8) {
@@ -990,6 +996,10 @@ public:
   }
 
   void ProcessGates(OC::IOFrame *io) {
+    // Process runs from the main loop, behind the audio: stamp edges with the
+    // time of their core tick, not now
+    const uint16_t age = (uint16_t)((uint16_t)OC::CORE::ticks - OC::CORE::process_tick);
+    const uint32_t at = micros() - (uint32_t)age * OC_CORE_TIMER_RATE;
     bool repeat = false;
     uint32_t edges = 0;
     for (int t = 0; t < 4; ++t) {
@@ -997,8 +1007,8 @@ public:
       const bool rose = io->digital_inputs.triggered(in);
       if (rose) edges |= 1u << t;
       switch (tr_job_[t]) {
-        case TR_LOOP: if (rose) deck_->ClockEvent(AudioBreakDeck::LOOP_TRIG); break;
-        case TR_CLOCK: if (rose) deck_->ClockEvent(AudioBreakDeck::PULSE); break;
+        case TR_LOOP: if (rose) deck_->ClockEvent(AudioBreakDeck::LOOP_TRIG, at); break;
+        case TR_CLOCK: if (rose) deck_->ClockEvent(AudioBreakDeck::PULSE, at); break;
         case TR_REPEAT: repeat |= io->digital_inputs.raised(in); break;
         case TR_NEXT: if (rose) deck_->Trigger(AudioBreakDeck::TRIG_NEXT); break;
         case TR_RANDOM: if (rose) deck_->Trigger(AudioBreakDeck::TRIG_RANDOM); break;
@@ -1058,6 +1068,8 @@ constexpr int AppBreaks::kPpqns[];
 constexpr float AppBreaks::kLfoBeats[];
 constexpr uint8_t AppBreaks::kLfoIcon[];
 
+AppBreaks *AppBreaks::midi_app_ = nullptr;
+
 FLASHMEM void AppBreaks::Init() {
   ResetParams();
   LoadSettings();
@@ -1066,6 +1078,9 @@ FLASHMEM void AppBreaks::Init() {
   PushTrim();
   SetupAudio();
   if (deck_) {
+    midi_app_ = this;
+    midi_timer_.begin(MidiTimerISR, kMidiPollUs);
+    midi_timer_.priority(kMidiPollPrio);
     files_.Init(deck_, slots_, kSampleRate, PsramPool());
     // the samples the slots had last time
     for (int s = 0; s < kSlots; ++s)
@@ -1121,7 +1136,6 @@ void AppBreaks::DrawScreensaver() const {
 
 void AppBreaks::Process(OC::IOFrame *ioframe) {
   if (!deck_) return;
-  ReadMidi();
   ProcessGates(ioframe);
   ProcessCv(ioframe);
   ProcessOuts(ioframe);

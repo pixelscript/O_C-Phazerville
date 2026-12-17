@@ -860,6 +860,12 @@ public:
       default: break;
     }
   }
+  // MIDI is read on its own timer, ahead of the audio ISR, so ticks are
+  // stamped when they arrive (app Process now runs from the main loop)
+  IntervalTimer midi_timer_;
+  static AppTape *midi_app_;
+  static void MidiTimerISR() { if (midi_app_) midi_app_->ReadMidi(); }
+
   void ReadMidi() {
     // Read every port so their buffers don't fill; only listen to the
     // chosen clock source. Everything except clock/start/stop is ignored.
@@ -1281,13 +1287,15 @@ public:
         snprintf(toast_buf_, sizeof(toast_buf_), "CLEAR %c", "ABXY"[t]);
         Toast(toast_buf_);
       } else {
-        selected_ = t;
-        if (page_ == PAGE_TRACK) MoveCursor(true, 0);  // its CV boxes may differ
+        // press: mute / unmute
+        muted_[t] = !muted_[t];
+        Post(tape::CMD_MUTE, t, muted_[t]);
+        Toast(muted_[t] ? "MUTE" : "UNMUTE");
       }
     } else if (event.type == UI::EVENT_BUTTON_LONG_PRESS && !z_held) {
-      muted_[t] = !muted_[t];
-      Post(tape::CMD_MUTE, t, muted_[t]);
-      Toast(muted_[t] ? "MUTE" : "UNMUTE");
+      // hold: select
+      selected_ = t;
+      if (page_ == PAGE_TRACK) MoveCursor(true, 0);  // its CV boxes may differ
     }
   }
 };
@@ -1297,12 +1305,19 @@ constexpr int AppTape::kMotorRate[];
 constexpr float AppTape::kRatios[];
 constexpr int AppTape::kRestartBars[];
 
+AppTape *AppTape::midi_app_ = nullptr;
+
 FLASHMEM void AppTape::Init() {
   last_us_ = micros();
   InitCvDefaults();
   LoadSettings();
   SetupAudio();
-  if (deck_) files_.Init(deck_, kSampleRate);
+  if (deck_) {
+    midi_app_ = this;
+    midi_timer_.begin(MidiTimerISR, kMidiPollUs);
+    midi_timer_.priority(kMidiPollPrio);
+    files_.Init(deck_, kSampleRate);
+  }
 }
 
 FLASHMEM void AppTape::HandleAppEvent(OC::AppEvent event) {
@@ -1364,7 +1379,6 @@ void AppTape::DrawScreensaver() const {
 
 void AppTape::Process(OC::IOFrame *ioframe) {
   if (deck_) {
-    ReadMidi();
     ProcessCv(ioframe);
   }
 

@@ -28,6 +28,7 @@ namespace OC {
     extern volatile bool display_update_enabled;
     extern volatile bool app_loop_enabled;
     extern size_t queue_max;
+    extern volatile uint16_t process_tick;  // tick of the frame in app Process
 
     static constexpr int RAM2_HEADROOM = 15360;
 

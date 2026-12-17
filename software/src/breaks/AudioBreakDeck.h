@@ -2,9 +2,9 @@
 //
 // Same threading as the Tape deck (src/tape/AudioTapeDeck.h):
 //  - loop()/UI posts commands through a single-producer queue (Post).
-//  - the core ISR flags trigger-input actions with an atomic bitmask (Trigger)
-//    and passes clock events, time-stamped, through a second single-producer
-//    queue (ClockEvent).
+//  - trigger-input actions are flagged with an atomic bitmask (Trigger).
+//  - clock events, time-stamped, go through a second queue (ClockEvent), fed
+//    from the MIDI timer and from app Process.
 //  - update() runs in the audio software interrupt and owns the engine.
 // The UI reads engine status directly; single fields are read atomically.
 // Audio leaves as float32 (the codec path on main-dev).
@@ -46,16 +46,21 @@ public:
   }
   void SetRepeatGate(bool on) { repeat_gate_ = on; }
 
-  // Clock events, time-stamped here; core ISR only
+  // Clock events with the time they happened (micros); any context
   enum ClockMsg : uint8_t { MIDI_TICK, MIDI_START, MIDI_CONTINUE, MIDI_STOP, PULSE, LOOP_TRIG };
-  void ClockEvent(ClockMsg msg) {
+  void ClockEvent(ClockMsg msg, uint32_t us) {
+    uint32_t primask;
+    __asm__ volatile("mrs %0, primask" : "=r"(primask));
+    __disable_irq();  // two producers: the MIDI timer can interrupt app Process
     const uint32_t head = ev_head_;
     const uint32_t next = (head + 1) % kEventQueueSize;
-    if (next == ev_tail_) return;  // full: drop
-    events_[head].msg = msg;
-    events_[head].us = micros();
-    __asm__ volatile("dmb" ::: "memory");
-    ev_head_ = next;
+    if (next != ev_tail_) {  // else full: drop
+      events_[head].msg = msg;
+      events_[head].us = us;
+      __asm__ volatile("dmb" ::: "memory");
+      ev_head_ = next;
+    }
+    if (!primask) __enable_irq();
   }
 
   // CV modulation from the core ISR, picked up at the next block

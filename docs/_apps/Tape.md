@@ -43,7 +43,7 @@ settings and tapes live on the SD card under `/TAPE/`.
 
 | Control | Action |
 | --- | --- |
-| **A / B / X / Y** | Select track A-D. **Hold** to mute / unmute it. |
+| **A / B / X / Y** | Mute / unmute track A-D. **Hold** to select it. |
 | **Z** (tap) | On the selected track: **record** → close the loop and **play** → **overdub** → play … |
 | **Z** (hold, release) | **Undo** the last overdub, new loop or clear. Again to **redo**. |
 | **Z** held + **A/B/X/Y** | **Clear** that track (undo brings it back). |
@@ -72,7 +72,7 @@ TR A  FX  CV  SD  SET  SYS        pages (the current one inverted)
 | **Left push**, or **right hold** | Back to the deck. |
 | **Z** | Still records / overdubs / undoes on the selected track, so you can keep playing. |
 
-Muting (holding a track button) and Z + track to clear are deck-only.
+Muting (pressing a track button) and Z + track to clear are deck-only.
 
 ### The deck
 
@@ -153,7 +153,7 @@ loops drift away from their timing.
 
 ### Track page
 
-For the selected track (pick it with A/B/X/Y):
+For the selected track (hold A/B/X/Y to pick it):
 
 - **Level**
 - **Mute**: shows what you hear right now; turn to mute / unmute. Give it a
