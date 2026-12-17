@@ -82,6 +82,14 @@ namespace OC {
       return output_route;
     }
 
+#ifdef STANDALONE_FIRMWARE
+    // (the float codec output itself: no passthrough, no USB monitor mix)
+    AudioStream_F32& DirectOutput() {
+      if (output_stream == nullptr) output_stream = new AudioOutputI2S2_F32();
+      return *output_stream;
+    }
+#endif
+
     void Init() {
       AudioMemory(AUDIO_MEMORY);
       AudioMemory_F32(F32_AUDIO_MEMORY);

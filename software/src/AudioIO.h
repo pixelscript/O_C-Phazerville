@@ -20,6 +20,11 @@ namespace OC {
 
     AudioStream_F32& InputStream(int interface = 0);
     AudioStream_F32& OutputStream();
+#ifdef STANDALONE_FIRMWARE
+    // The I2S2 output itself, without the routing passthrough (one block less
+    // latency). Create your source objects before calling this.
+    AudioStream_F32& DirectOutput();
+#endif
     void Init();
   }
 }

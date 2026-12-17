@@ -56,6 +56,7 @@
 #include "PhzConfig.h"
 #include "VBiasManager.h"
 #include "HSClockManager.h"
+#include "vector_osc/WaveformManager.h"  // also needed without Hemisphere
 
 #ifndef NO_HEMISPHERE
 // applets
@@ -262,6 +263,13 @@ FLASHMEM void BuildAppData(AppData &out) {
 }
 
 FLASHMEM void SaveAppData() {
+#ifdef STANDALONE_FIRMWARE
+  // The standalone images (Tape, Breaks) share EEPROM, LittleFS and the SD
+  // card's GLOBALS.CFG with Phazerville but only have a couple of apps; saving
+  // here would overwrite Phazerville's app data and global settings. Their
+  // own settings live in their folders on the SD card.
+  return;
+#endif
   SaveGlobalSettings(); // yeah, why not
   BuildAppData(app_data);
   app_data_storage.Save(app_data);
@@ -458,7 +466,14 @@ FLASHMEM bool AppSwitcher::Init(bool reset_settings) {
     //OC::DAC::restore_scaling(global_settings.DAC_scaling);
   }
 
+#ifdef STANDALONE_FIRMWARE
+  // Never offer a factory reset from a standalone image: it would wipe
+  // Phazerville's settings and presets. Missing settings just mean defaults.
+  reset_settings = false;
+  if (false) {
+#else
   if (reset_settings || !global_settings.valid) {
+#endif
     if (ui.ConfirmReset()) {
       APPS_SERIAL_PRINTLN("Erase EEPROM ...");
       EEPtr d = EEPROM_GLOBALSETTINGS_START;
