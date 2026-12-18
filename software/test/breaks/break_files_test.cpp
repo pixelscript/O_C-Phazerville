@@ -291,8 +291,22 @@ static void TestProjects() {
   char path[64];
   breaks::BreakProjects::PathOf("AMEN", path, sizeof(path));
   CHECK(!strcmp(path, "/BREAKS/PROJECTS/AMEN.TXT"));
-  CHECK(breaks::BreakProjects::kChars[breaks::BreakProjects::CharIndex('q')] == 'Q');
-  CHECK(breaks::BreakProjects::CharIndex('!') == 0);
+  CHECK(sa::kNameChars[sa::NameCharIndex('q')] == 'Q');
+  CHECK(sa::NameCharIndex('!') == 0);
+  // the editor: move along, change letters (wrapping), take the tidied name
+  sa::NameEditor ed;
+  ed.Begin("AB");
+  CHECK(ed.open && strlen(ed.text) == 12 && ed.text[2] == ' ');
+  ed.Turn(true, 2);     // to the 3rd letter
+  ed.Turn(false, 3);    // ' ' -> 'C'
+  ed.Turn(true, -5);    // stops at the start
+  ed.Turn(false, -2);   // 'A' -> ' ' -> '_' (wraps)
+  char out[24];
+  ed.Take(out, sizeof(out), "X");
+  CHECK(!strcmp(out, "_BC") && !ed.open);
+  ed.Begin("");
+  ed.Take(out, sizeof(out), "TAPE");
+  CHECK(!strcmp(out, "TAPE"));
 }
 
 int main() {

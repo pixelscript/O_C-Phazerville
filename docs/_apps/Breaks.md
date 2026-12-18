@@ -46,7 +46,7 @@ slots load again when you power on.
 
 At power-on Breaks loads the last session but **waits** (the header shows
 *WAIT*). It starts on the first of: MIDI Start, a MIDI or pulse clock tick, a
-loop trigger, or holding **Z**. If your sequencer sends clock while it's
+loop trigger, or a tap on **Z**. If your sequencer sends clock while it's
 stopped, Breaks will start as soon as it hears it.
 
 ### Samples
@@ -94,8 +94,7 @@ Loading over a slot, or emptying it (Z + slot), frees its memory first.
 | **Right encoder** | **Volume** (the same side as Tape's level). |
 | **Left push** (hold) | **Beat repeat** while held. |
 | **Z** held + **left push** | **Reroll**: a new shuffle. |
-| **Z** (tap) | Back to the top of the loop. |
-| **Z** (hold) | Stop / start. |
+| **Z** (tap) | Stop / start (as in Tape). The loop trigger and MIDI Start bring it back to the top. |
 | **Right push** | Open the **menu** (at the page you were last on). |
 | **Z** held + **right push** | Phazerville's app menu (Setup / About: calibration etc.). |
 
@@ -315,7 +314,7 @@ g++ -O2 -std=c++17 -Wall -I. -o /tmp/bft break_files_test.cpp && /tmp/bft
 ```
 
 Code shared with Tape (the MIDI clock follower, MIDI input, CV boxes, menu
-tabs, CV page and System page) is in `software/src/standalone/`. A change
+tabs, CV page, System page, LFO and name editor) is in `software/src/standalone/`. A change
 there changes both apps, so build and test both.
 
 ### Licence

@@ -35,6 +35,7 @@
 #include "../standalone/MidiIn.h"
 #include "../standalone/StandaloneUI.h"
 #include "../standalone/Lfo.h"
+#include "../standalone/NameEditor.h"
 
 extern "C" uint8_t external_psram_size;
 
@@ -52,9 +53,12 @@ public:
 
   // ---- tapes on the SD card
   tape::TapeFiles files_;
-  int tape_cursor_ = 0;          // 0 = "save new", then saved tapes newest first
-  uint32_t confirm_until_ = 0;   // load needs a second Z within this time
-  int confirm_tape_ = -1;
+  int tape_cursor_ = 0;          // 0 = "save new", then the saved tapes by name
+  uint32_t confirm_until_ = 0;   // load / save over: a second Z within this time
+  int confirm_row_ = -1;
+  bool confirm_save_ = false;
+  sa::NameEditor name_ed_;       // naming a new tape
+  char tape_[tape::TapeFiles::kNameMax + 1] = "";  // the one loaded or saved last
 
   // ---- settings file: saved a few seconds after the last change
   static constexpr const char *kSettingsPath = "/TAPE/SETTINGS.TXT";
@@ -265,6 +269,7 @@ public:
     f.printf("resetin %d\nresetto %d\nrestart %d\n", reset_in_, reset_as_played_ ? 1 : 0, restart_);
     f.printf("reverse %d\nmutecv %d\n", rev_in_time_ ? 1 : 0, mute_toggle_ ? 1 : 0);
     f.printf("pulse %d %d\nlfo %d %d\n", pulse_in_, ppqn_, lfo_rate_, lfo_shape_);
+    if (tape_[0]) f.printf("tape %s\n", tape_);
     sa::WriteCv(f, cv_, CVD_COUNT);
     f.print("tracks2");
     for (int k = 0; k < kTracks; ++k)
@@ -291,11 +296,13 @@ public:
     for (int d = 0; d < CVD_COUNT; ++d) cv_read[d] = CvAssign{0, 100};
     char line[256];
     while (f.available()) {
-      const size_t n = f.readBytesUntil('\n', line, sizeof(line) - 1);
+      size_t n = f.readBytesUntil('\n', line, sizeof(line) - 1);
+      if (n && line[n - 1] == '\r') --n;  // (edited on Windows)
       line[n] = 0;
       int v = 0, v2 = 0;
       if (sscanf(line, "version %d", &v) == 1) version = v;
       else if (sscanf(line, "resetin %d", &v) == 1) reset_in_ = constrain(v, 0, kCvIns);
+      else if (!strncmp(line, "tape ", 5)) snprintf(tape_, sizeof(tape_), "%s", line + 5);
       else if (sscanf(line, "pulse %d %d", &v, &v2) == 2) {
         pulse_in_ = constrain(v, 0, kCvIns);
         ppqn_ = PpqnAt(PpqnIndex(v2));
@@ -361,12 +368,16 @@ public:
 
   // Tapes page rows: "save new", then saved tapes newest first
   int TapeRows() const { return 1 + files_.count(); }
-  int TapeAt(int row) const { return files_.number(files_.count() - row); }
+  const char *TapeAt(int row) const { return files_.name(row - 1); }
 
   void DrawTapesPage() const {
     if (!files_.card()) {
       graphics.setPrintPos(2, 25);
       graphics.print("No SD card");
+      return;
+    }
+    if (name_ed_.open) {
+      name_ed_.Draw(graphics);
       return;
     }
     if (files_.busy()) {
@@ -385,42 +396,86 @@ public:
       if (row == 0) {
         graphics.print("+ Save new tape");
       } else {
-        char name[8];
-        snprintf(name, sizeof(name), "T%03d", TapeAt(row));
-        graphics.print(name);
+        const char *n = TapeAt(row);
+        graphics.print(!strcasecmp(n, tape_) ? "*" : " ");
+        graphics.print(n);
       }
       if (row == tape_cursor_) graphics.invertRect(0, y - 1, 128, 9);
     }
     graphics.setPrintPos(2, 55);
-    if (millis() < confirm_until_) graphics.print("Z again: replace loops");
+    if (millis() < confirm_until_) graphics.print(confirm_save_ ? "Hold Z again: save" : "Z again: load");
     else if (files_.message()[0]) graphics.print(files_.message());
-    else graphics.print(tape_cursor_ ? "Z: load" : "Z: save");
+    else graphics.print(tape_cursor_ ? "Z load  hold: save over" : "Z: name and save");
   }
 
-  void TapesAction() {
+  // As Breaks' projects: "+ Save new tape" names one; on a tape, Z twice
+  // loads it and holding Z twice saves over it
+  void TapesAction(bool hold) {
     if (!files_.card() || files_.busy()) return;
     if (tape_cursor_ == 0) {
-      tape::SessionTrack meta[kTracks];
-      for (int k = 0; k < kTracks; ++k) {
-        meta[k].level = level_[k];
-        meta[k].mod = mod_[k];
-        meta[k].amount = mod_amt_[k];
-        meta[k].muted = muted_[k];
-        meta[k].speed = (int)lroundf((track_rev_[k] ? -track_speed_[k] : track_speed_[k]) * 1000.0f);
-        meta[k].stutter_div = stutter_div_[k];
-        meta[k].stutter_pos = stutter_pos_[k];
-      }
-      files_.StartSave(meta);
+      if (hold) return;
+      char fresh[tape::TapeFiles::kNameMax + 1];
+      files_.FreshName(fresh, sizeof(fresh));
+      name_ed_.Begin(fresh);
       return;
     }
-    const int n = TapeAt(tape_cursor_);
-    if (millis() < confirm_until_ && confirm_tape_ == n) {
+    const int row = tape_cursor_;
+    if (millis() < confirm_until_ && confirm_row_ == row && confirm_save_ == hold) {
       confirm_until_ = 0;
-      files_.StartLoad(n);
+      if (hold) SaveTape(TapeAt(row));
+      else LoadTape(TapeAt(row));
     } else {
-      confirm_tape_ = n;
+      confirm_row_ = row;
+      confirm_save_ = hold;
       confirm_until_ = millis() + 3000;
     }
+  }
+
+  void SaveTape(const char *name_in) {
+    char name[tape::TapeFiles::kNameMax + 1];
+    snprintf(name, sizeof(name), "%s", name_in);  // (TapeAt's buffer changes as the list does)
+    tape::SessionTrack meta[kTracks];
+    for (int k = 0; k < kTracks; ++k) {
+      meta[k].level = level_[k];
+      meta[k].mod = mod_[k];
+      meta[k].amount = mod_amt_[k];
+      meta[k].muted = muted_[k];
+      meta[k].speed = (int)lroundf((track_rev_[k] ? -track_speed_[k] : track_speed_[k]) * 1000.0f);
+      meta[k].stutter_div = stutter_div_[k];
+      meta[k].stutter_pos = stutter_pos_[k];
+    }
+    if (files_.StartSave(meta, name)) {
+      snprintf(tape_, sizeof(tape_), "%s", name);
+      MarkDirty();
+    }
+  }
+
+  void LoadTape(const char *name_in) {
+    char name[tape::TapeFiles::kNameMax + 1];
+    snprintf(name, sizeof(name), "%s", name_in);
+    if (files_.StartLoad(name)) {
+      snprintf(tape_, sizeof(tape_), "%s", name);
+      MarkDirty();
+    }
+  }
+
+  // The name editor closed: save under that name (a taken one asks first)
+  void FinishName(bool save) {
+    if (!save) {
+      name_ed_.open = false;
+      return;
+    }
+    char n[tape::TapeFiles::kNameMax + 1];
+    name_ed_.Take(n, sizeof(n), "TAPE");
+    const int i = files_.Find(n);
+    if (i >= 0) {
+      tape_cursor_ = i + 1;
+      confirm_row_ = tape_cursor_;
+      confirm_save_ = true;
+      confirm_until_ = millis() + 3000;
+      return;
+    }
+    SaveTape(n);
   }
 
   // A load finished: take on its levels and modifiers
@@ -1196,6 +1251,7 @@ public:
       return;
     }
     amt_edit_ = false;
+    name_ed_.open = false;
     constexpr int kMenuPages = PAGE_COUNT - 1;
     if (b < 2) {
       const int p = (page_ - 1 + (b ? 1 : kMenuPages - 1)) % kMenuPages;
@@ -1224,9 +1280,12 @@ public:
         Toast(muted_[t] ? "MUTE" : "UNMUTE");
       }
     } else if (event.type == UI::EVENT_BUTTON_LONG_PRESS && !z_held) {
-      // hold: select
+      // hold: record / close the loop / overdub / play on this track (as its
+      // TR input does), and the level knob follows it. (Lands half a second
+      // after the button goes down: TR1-4 are the tight way in.)
       selected_ = t;
       if (page_ == PAGE_TRACK) MoveCursor(true, 0);  // its CV boxes may differ
+      Post(tape::CMD_ACTION, t);
     }
   }
 };
@@ -1343,22 +1402,23 @@ FLASHMEM void AppTape::HandleButtonEvent(const UI::Event &event) {
       } else if (page_ == PAGE_SYSTEM) {
         if (event.type == UI::EVENT_BUTTON_PRESS) SwitchFirmware(boot_cursor_);
       } else if (page_ == PAGE_TAPES) {
-        if (event.type == UI::EVENT_BUTTON_PRESS) TapesAction();
-      } else if (event.type == UI::EVENT_BUTTON_PRESS) {
-        // tap: record / close loop / overdub / play on the selected track
-        Post(tape::CMD_ACTION, selected_);
-      } else if (event.type == UI::EVENT_BUTTON_LONG_RELEASE && deck_) {
-        // hold and release: undo the last overdub / loop / clear, again to redo
-        const tape::TapeEngine &e = deck_->engine();
-        Toast(AnyWriting() && !e.undo_busy() ? "UNDO" :
-              e.undo_kind() == tape::UNDO_NONE ? "NO UNDO" :
-              e.undo_undone() ? "REDO" : "UNDO");
-        Post(tape::CMD_UNDO, 0);
+        if (name_ed_.open) { if (event.type == UI::EVENT_BUTTON_PRESS) FinishName(true); }
+        else if (event.type == UI::EVENT_BUTTON_PRESS) TapesAction(false);
+        else if (event.type == UI::EVENT_BUTTON_LONG_PRESS) TapesAction(true);
+      } else if (event.type == UI::EVENT_BUTTON_PRESS && deck_) {
+        // tap: tape stop / start (as in Breaks)
+        const bool run = !deck_->engine().running();
+        Post(tape::CMD_TRANSPORT, 0, run);
+        Toast(run ? "START" : "STOP");
       }
       break;
 
     case OC::CONTROL_BUTTON_L:
       if (!deck_) break;
+      if (name_ed_.open) {
+        if (event.type == UI::EVENT_BUTTON_PRESS) FinishName(false);  // cancel
+        break;
+      }
       if (event.type == UI::EVENT_BUTTON_DOWN && (event.mask & OC::CONTROL_BUTTON_Z)) {
         // Z + left push: back to normal speed, forwards
         z_combo_ = true;
@@ -1374,9 +1434,12 @@ FLASHMEM void AppTape::HandleButtonEvent(const UI::Event &event) {
         PushSpeed();
         Toast(reverse_ ? "REVERSE" : "FORWARD");
       } else if (event.type == UI::EVENT_BUTTON_LONG_PRESS && !l_combo_) {
-        const bool run = !deck_->engine().running();
-        Post(tape::CMD_TRANSPORT, 0, run);
-        Toast(run ? "START" : "STOP");
+        // hold: undo the last overdub / loop / clear, again to redo
+        const tape::TapeEngine &e = deck_->engine();
+        Toast(AnyWriting() && !e.undo_busy() ? "UNDO" :
+              e.undo_kind() == tape::UNDO_NONE ? "NO UNDO" :
+              e.undo_undone() ? "REDO" : "UNDO");
+        Post(tape::CMD_UNDO, 0);
       }
       if (event.type == UI::EVENT_BUTTON_PRESS || event.type == UI::EVENT_BUTTON_LONG_RELEASE)
         l_combo_ = false;
@@ -1440,7 +1503,8 @@ FLASHMEM void AppTape::HandleEncoderEvent(const UI::Event &event) {
     return;
   }
   if (page_ == PAGE_TAPES) {
-    if (!files_.busy()) tape_cursor_ = constrain(tape_cursor_ + event.value, 0, TapeRows() - 1);
+    if (name_ed_.open) name_ed_.Turn(event.control == OC::CONTROL_ENCODER_L, event.value);
+    else if (!files_.busy()) tape_cursor_ = constrain(tape_cursor_ + event.value, 0, TapeRows() - 1);
     confirm_until_ = 0;
     return;
   }

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "../standalone/NameEditor.h"
 #ifdef TAPE_HOST_TEST
 #include "tape_host_shims.h"  // in software/test/tape: fake SD card and deck
 #else
@@ -40,6 +41,7 @@ class TapeFiles {
 public:
   enum State : uint8_t { IDLE, SAVING, LOAD_WAIT, LOADING, LOAD_DONE };
   static constexpr int kMaxTapes = 64;
+  static constexpr int kNameMax = 24;  // a tape is the folder /TAPE/<name> (old ones: T001 ...)
   static constexpr uint32_t kChunkFrames = 4096;      // 16 KB per SD transfer
   static constexpr int kChunksPerStep = 2;
 
@@ -53,7 +55,16 @@ public:
   bool busy() const { return state_ != IDLE && state_ != LOAD_DONE; }
   State state() const { return state_; }
   int count() const { return count_; }
-  int number(int i) const { return numbers_[i]; }
+  const char *name(int i) const { return names_[i]; }
+  int Find(const char *name) const {
+    for (int i = 0; i < count_; ++i)
+      if (!strcasecmp(names_[i], name)) return i;
+    return -1;
+  }
+  // A name not taken yet: TAPE 1, TAPE 2, ...
+  void FreshName(char *out, size_t n) const {
+    sa::FreshName("TAPE", out, n, [this](const char *x) { return Find(x) >= 0; });
+  }
   const char *message() const { return message_; }
   const SessionTrack &session(int k) const { return session_[k]; }
 
@@ -74,33 +85,44 @@ public:
     if (!SD.exists("/TAPE")) SD.mkdir("/TAPE");
     File dir = SD.open("/TAPE");
     if (!dir) return;
-    while (true) {
+    while (count_ < kMaxTapes) {
       File f = dir.openNextFile();
       if (!f) break;
-      const char *name = f.name();
-      if (f.isDirectory() && name[0] == 'T' && count_ < kMaxTapes) {
-        const int n = atoi(name + 1);
-        if (n > 0) numbers_[count_++] = n;
+      const char *n = f.name();
+      if (f.isDirectory() && n[0] != '.' && strlen(n) <= (size_t)kNameMax) {
+        snprintf(names_[count_], sizeof(names_[0]), "%s", n);
+        ++count_;
       }
       f.close();
     }
     dir.close();
-    // sort, oldest first
+    // by name (the old numbered ones in order: T001, T002 ...)
     for (int i = 1; i < count_; ++i)
-      for (int j = i; j > 0 && numbers_[j] < numbers_[j - 1]; --j) {
-        const int t = numbers_[j];
-        numbers_[j] = numbers_[j - 1];
-        numbers_[j - 1] = t;
+      for (int j = i; j > 0 && strcasecmp(names_[j], names_[j - 1]) < 0; --j) {
+        char t[kNameMax + 1];
+        memcpy(t, names_[j], sizeof(t));
+        memcpy(names_[j], names_[j - 1], sizeof(t));
+        memcpy(names_[j - 1], t, sizeof(t));
       }
   }
 
-  // Save the tracks that have loops into a new tape folder
-  bool StartSave(const SessionTrack meta[kTracks]) {
+  // Save the tracks that have loops as tape `name` (a new one, or over one)
+  bool StartSave(const SessionTrack meta[kTracks], const char *name) {
     if (!SDcard_Ready || busy() || !deck_) return Fail("No SD card");
-    const int n = (count_ ? numbers_[count_ - 1] : 0) + 1;
-    if (n > 999) return Fail("Too many tapes");
-    snprintf(dir_, sizeof(dir_), "/TAPE/T%03d", n);
-    if (!SD.mkdir(dir_)) return Fail("Can't make folder");
+    if (!SD.exists("/TAPE")) SD.mkdir("/TAPE");
+    snprintf(dir_, sizeof(dir_), "/TAPE/%s", name);
+    if (SD.exists(dir_)) {
+      // saving over it: its old loops go (a track left empty mustn't come back)
+      char path[64];
+      for (int k = 0; k < kTracks; ++k) {
+        TrackPath(path, sizeof(path), k, ".WAV");
+        SD.remove(path);
+      }
+      snprintf(path, sizeof(path), "%s/SESSION.TXT", dir_);
+      SD.remove(path);
+    } else if (!SD.mkdir(dir_)) {
+      return Fail("Can't make folder");
+    }
 
     const TapeEngine &e = deck_->engine();
     total_frames_ = done_frames_ = 0;
@@ -115,19 +137,19 @@ public:
 
     track_ = -1;
     state_ = SAVING;
-    tape_number_ = n;
+    snprintf(tape_name_, sizeof(tape_name_), "%s", name);
     NextSaveTrack();
     return true;
   }
 
   // Replace the current loops with a saved tape
-  bool StartLoad(int number) {
+  bool StartLoad(const char *name) {
     if (!SDcard_Ready || busy() || !deck_) return Fail("No SD card");
-    snprintf(dir_, sizeof(dir_), "/TAPE/T%03d", number);
+    snprintf(dir_, sizeof(dir_), "/TAPE/%s", name);
     if (!ReadSession()) return Fail("No SESSION.TXT");
     deck_->Post(CMD_LOCK, 0, 1);
     deck_->Post(CMD_RESET_ALL, 0);
-    tape_number_ = number;
+    snprintf(tape_name_, sizeof(tape_name_), "%s", name);
     wait_steps_ = 0;
     state_ = LOAD_WAIT;
     return true;
@@ -163,12 +185,12 @@ private:
   AudioTapeDeck *deck_ = nullptr;
   uint32_t sample_rate_ = 48000;
   State state_ = IDLE;
-  int numbers_[kMaxTapes];
+  char names_[kMaxTapes][kNameMax + 1];
   int count_ = 0;
-  char dir_[24];
-  char message_[24] = "";
+  char dir_[40];
+  char message_[40] = "";
   SessionTrack session_[kTracks];
-  int tape_number_ = 0;
+  char tape_name_[kNameMax + 1] = "";
   uint32_t wait_steps_ = 0;
 
   // current transfer
@@ -195,7 +217,7 @@ private:
 
   // ---- session file
   bool WriteSession(uint32_t master) {
-    char path[40];
+    char path[64];
     snprintf(path, sizeof(path), "%s/SESSION.TXT", dir_);
     SD.remove(path);
     File f = SD.open(path, FILE_WRITE);
@@ -211,7 +233,7 @@ private:
   }
 
   bool ReadSession() {
-    char path[40];
+    char path[64];
     snprintf(path, sizeof(path), "%s/SESSION.TXT", dir_);
     for (int k = 0; k < kTracks; ++k) session_[k] = SessionTrack();
     File f = SD.open(path, FILE_READ);
@@ -254,12 +276,12 @@ private:
     if (file_) file_.close();
     do { ++track_; } while (track_ < kTracks && !session_[track_].length);
     if (track_ >= kTracks) {
-      snprintf(message_, sizeof(message_), "Saved T%03d", tape_number_);
+      snprintf(message_, sizeof(message_), "Saved %s", tape_name_);
       state_ = IDLE;
       Scan();
       return;
     }
-    char path[40];
+    char path[64];
     TrackPath(path, sizeof(path), track_, ".WAV");
     SD.remove(path);
     file_ = SD.open(path, FILE_WRITE);
@@ -336,7 +358,7 @@ private:
         return;
       }
       if (!session_[track_].length) continue;
-      char path[40];
+      char path[64];
       TrackPath(path, sizeof(path), track_, ".WAV");
       if (!OpenWav(path)) {
         if (file_) file_.close();
@@ -395,7 +417,7 @@ private:
       deck_->Post(CMD_LOADED, best, (int32_t)session_[best].length);
     }
     deck_->Post(CMD_LOCK, 0, 0);
-    snprintf(message_, sizeof(message_), "Loaded T%03d", tape_number_);
+    snprintf(message_, sizeof(message_), "Loaded %s", tape_name_);
     state_ = LOAD_DONE;
   }
 };

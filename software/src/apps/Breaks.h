@@ -39,6 +39,7 @@
 #include "../HSMIDI.h"
 #include "../standalone/MidiIn.h"
 #include "../standalone/StandaloneUI.h"
+#include "../standalone/NameEditor.h"
 
 extern "C" uint8_t external_psram_size;
 
@@ -132,9 +133,7 @@ public:
   breaks::BreakProjects projects_;
   int prj_cursor_ = 0;
   char project_[breaks::BreakProjects::kNameMax + 1] = "";  // the one loaded or saved last
-  bool naming_ = false;          // the name editor is open
-  char name_[breaks::BreakProjects::kEditLen + 1];
-  int name_pos_ = 0;
+  sa::NameEditor name_ed_;       // naming a new project
   uint32_t confirm_until_ = 0;   // second press within this (load, save over)
   int confirm_row_ = -1;
   bool confirm_save_ = false;
@@ -330,18 +329,8 @@ public:
       graphics.print("No SD card");
       return;
     }
-    if (naming_) {
-      // the name, the letter being changed underlined
-      graphics.setPrintPos(2, 14);
-      graphics.print("Name:");
-      for (int i = 0; i < breaks::BreakProjects::kEditLen; ++i) {
-        const int x = 2 + i * 10, y = 30;
-        graphics.setPrintPos(x + 2, y);
-        graphics.print(name_[i] == ' ' ? '.' : name_[i]);
-        if (i == name_pos_) graphics.invertRect(x, y - 2, 10, 11);
-      }
-      graphics.setPrintPos(2, 55);
-      graphics.print("Z: save  L: cancel");
+    if (name_ed_.open) {
+      name_ed_.Draw(graphics);
       return;
     }
     if (files_.state() != breaks::BreakFiles::IDLE) {
@@ -378,11 +367,9 @@ public:
     prj_msg_ = nullptr;
     if (prj_cursor_ == 0) {
       if (hold) return;
-      projects_.FreshName(name_, sizeof(name_));
-      for (size_t i = strlen(name_); i < sizeof(name_) - 1; ++i) name_[i] = ' ';
-      name_[sizeof(name_) - 1] = 0;
-      name_pos_ = 0;
-      naming_ = true;
+      char fresh[breaks::BreakProjects::kNameMax + 1];
+      projects_.FreshName(fresh, sizeof(fresh));
+      name_ed_.Begin(fresh);
       return;
     }
     const int row = prj_cursor_;
@@ -454,23 +441,14 @@ public:
     Toast("LOADED");
   }
 
-  void NameKey(bool left, int delta) {
-    if (left) {
-      name_pos_ = constrain(name_pos_ + delta, 0, breaks::BreakProjects::kEditLen - 1);
-    } else {
-      const int n = breaks::BreakProjects::CharCount();
-      int c = breaks::BreakProjects::CharIndex(name_[name_pos_]) + delta;
-      c = ((c % n) + n) % n;
-      name_[name_pos_] = breaks::BreakProjects::kChars[c];
-    }
-  }
 
   void FinishName(bool save) {
-    naming_ = false;
-    if (!save) return;
-    char n[sizeof(name_)];
-    snprintf(n, sizeof(n), "%s", name_);
-    breaks::BreakProjects::Tidy(n);
+    if (!save) {
+      name_ed_.open = false;
+      return;
+    }
+    char n[breaks::BreakProjects::kNameMax + 1];
+    name_ed_.Take(n, sizeof(n), "PROJECT");
     if (projects_.Find(n) >= 0) {
       // taken: confirm before saving over it
       prj_cursor_ = projects_.Find(n) + 1;
@@ -1092,7 +1070,7 @@ public:
   void OnMenuButton(int b, const UI::Event &event) {
     if (event.type != UI::EVENT_BUTTON_PRESS) return;
     amt_edit_ = false;
-    naming_ = false;
+    name_ed_.open = false;
     constexpr int kMenuPages = PAGE_COUNT - 1;
     if (b < 2) {
       const int p = (page_ - 1 + (b ? 1 : kMenuPages - 1)) % kMenuPages;
@@ -1232,14 +1210,11 @@ FLASHMEM void AppBreaks::HandleButtonEvent(const UI::Event &event) {
       } else if (page_ == PAGE_SD) {
         if (event.type == UI::EVENT_BUTTON_PRESS) SdAction();
       } else if (page_ == PAGE_PROJECTS) {
-        if (naming_) { if (event.type == UI::EVENT_BUTTON_PRESS) FinishName(true); }
+        if (name_ed_.open) { if (event.type == UI::EVENT_BUTTON_PRESS) FinishName(true); }
         else if (event.type == UI::EVENT_BUTTON_PRESS) ProjectAction(false);
         else if (event.type == UI::EVENT_BUTTON_LONG_PRESS) ProjectAction(true);
-      } else if (event.type == UI::EVENT_BUTTON_PRESS) {
-        // tap: back to the top of the loop
-        Post(breaks::CMD_RESTART, 0);
-        Toast("RESTART");
-      } else if (event.type == UI::EVENT_BUTTON_LONG_PRESS && deck_) {
+      } else if (event.type == UI::EVENT_BUTTON_PRESS && deck_) {
+        // tap: stop / start (as in Tape)
         const bool run = !deck_->engine().running();
         Post(breaks::CMD_TRANSPORT, 0, run);
         Toast(run ? "START" : "STOP");
@@ -1247,7 +1222,7 @@ FLASHMEM void AppBreaks::HandleButtonEvent(const UI::Event &event) {
       break;
 
     case OC::CONTROL_BUTTON_L:
-      if (naming_) {
+      if (name_ed_.open) {
         if (event.type == UI::EVENT_BUTTON_PRESS) FinishName(false);  // cancel
         break;
       }
@@ -1320,7 +1295,7 @@ FLASHMEM void AppBreaks::HandleEncoderEvent(const UI::Event &event) {
       SdScroll(event.value);
       break;
     case PAGE_PROJECTS:
-      if (naming_) NameKey(left, event.value);
+      if (name_ed_.open) name_ed_.Turn(left, event.value);
       else {
         prj_cursor_ = constrain(prj_cursor_ + event.value, 0, PrjRows() - 1);
         prj_msg_ = nullptr;

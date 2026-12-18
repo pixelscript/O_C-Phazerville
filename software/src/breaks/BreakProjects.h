@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include "../standalone/NameEditor.h"
 
 namespace breaks {
 
@@ -14,9 +15,7 @@ static constexpr const char *kProjectDir = "/BREAKS/PROJECTS";
 class BreakProjects {
 public:
   static constexpr int kMax = 64;      // projects listed
-  static constexpr int kNameMax = 24;  // stored names (the editor makes up to kEditLen)
-  static constexpr int kEditLen = 12;
-  static constexpr const char *kChars = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+  static constexpr int kNameMax = 24;  // stored names (the editor makes up to 12)
 
   int count() const { return count_; }
   const char *name(int i) const { return names_[i]; }
@@ -68,29 +67,13 @@ public:
   }
 
   // Trim spaces at both ends; an empty name becomes "PROJECT"
-  static void Tidy(char *name) {
-    size_t l = strlen(name);
-    while (l && name[l - 1] == ' ') name[--l] = 0;
-    size_t s = 0;
-    while (name[s] == ' ') ++s;
-    if (s) memmove(name, name + s, l - s + 1);
-    if (!name[0]) strcpy(name, "PROJECT");
-  }
+  static void Tidy(char *name) { sa::TidyName(name, "PROJECT"); }
 
   // A name not taken yet: PROJECT 1, PROJECT 2, ...
   void FreshName(char *out, size_t n) const {
-    for (int i = 1; i < 1000; ++i) {
-      snprintf(out, n, "PROJECT %d", i);
-      if (Find(out) < 0) return;
-    }
+    sa::FreshName("PROJECT", out, n, [this](const char *x) { return Find(x) >= 0; });
   }
 
-  // The editor's character set: index of c (unknown ones as a space)
-  static int CharIndex(char c) {
-    const char *p = strchr(kChars, toupper((unsigned char)c));
-    return p && c ? (int)(p - kChars) : 0;
-  }
-  static int CharCount() { return (int)strlen(kChars); }
 
 private:
   char names_[kMax][kNameMax + 1];

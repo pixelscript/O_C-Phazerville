@@ -45,19 +45,23 @@ int main(int argc, char **argv) {
   SessionTrack meta[kTracks];
   meta[0].level = 80; meta[2].mod = MOD_STUTTER; meta[2].amount = 75; meta[2].muted = true;
   meta[2].speed = -500; meta[2].stutter_div = 6; meta[2].stutter_pos = 33;
-  CHECK(files.StartSave(meta));
+  char fresh[24];
+  files.FreshName(fresh, sizeof(fresh));
+  CHECK(!strcmp(fresh, "TAPE 1"));
+  CHECK(files.StartSave(meta, "MY TAPE"));
   int steps = 0;
   while (files.busy() && steps++ < 10000) files.Step();
   CHECK(!files.busy());
-  CHECK(files.count() == 1 && files.number(0) == 1);
-  CHECK(Fs().files.count("/TAPE/T001/A.WAV") && Fs().files.count("/TAPE/T001/C.WAV"));
-  CHECK(!Fs().files.count("/TAPE/T001/B.WAV"));
-  CHECK(Fs().files["/TAPE/T001/A.WAV"]->size() == 44 + lenA * 4);
+  CHECK(files.count() == 1 && !strcmp(files.name(0), "MY TAPE"));
+  CHECK(!strcmp(files.message(), "Saved MY TAPE"));
+  CHECK(Fs().files.count("/TAPE/MY TAPE/A.WAV") && Fs().files.count("/TAPE/MY TAPE/C.WAV"));
+  CHECK(!Fs().files.count("/TAPE/MY TAPE/B.WAV"));
+  CHECK(Fs().files["/TAPE/MY TAPE/A.WAV"]->size() == 44 + lenA * 4);
 
   // dump the WAVs so they can be checked with another reader
   if (argc > 1) {
     for (const char *n : {"A", "C"}) {
-      std::string p = std::string("/TAPE/T001/") + n + ".WAV";
+      std::string p = std::string("/TAPE/MY TAPE/") + n + ".WAV";
       FILE *f = std::fopen((std::string(argv[1]) + "/" + n + ".WAV").c_str(), "wb");
       std::fwrite(Fs().files[p]->data(), 1, Fs().files[p]->size(), f);
       std::fclose(f);
@@ -67,7 +71,7 @@ int main(int argc, char **argv) {
   // scribble over the loops, then load the tape back
   deck.Post(CMD_CLEAR, 0);
   for (auto &v : mem) v = 1234;
-  CHECK(files.StartLoad(1));
+  CHECK(files.StartLoad("MY TAPE"));
   steps = 0;
   while (files.state() != TapeFiles::LOAD_DONE && steps++ < 10000) {
     files.Step();
@@ -85,10 +89,22 @@ int main(int argc, char **argv) {
   CHECK(files.session(0).speed == 1000 && files.session(0).stutter_pos == -1);
   CHECK(!deck.e.locked());
 
-  // a second save goes in T002
-  CHECK(files.StartSave(meta));
+  files.Ack();
+
+  // another name: a second tape, listed by name
+  CHECK(files.StartSave(meta, "AMEN"));
   while (files.busy()) files.Step();
-  CHECK(files.count() == 2 && files.number(1) == 2);
+  CHECK(files.count() == 2 && !strcmp(files.name(0), "AMEN") && !strcmp(files.name(1), "MY TAPE"));
+  CHECK(files.Find("my tape") == 1);
+
+  // saving over a tape with C now empty: C's old loop goes
+  deck.Post(CMD_CLEAR, 2);
+  run(128 * 64, 0);
+  CHECK(!deck.e.track(2).visible());
+  CHECK(files.StartSave(meta, "MY TAPE"));
+  while (files.busy()) files.Step();
+  CHECK(files.count() == 2);
+  CHECK(Fs().files.count("/TAPE/MY TAPE/A.WAV") && !Fs().files.count("/TAPE/MY TAPE/C.WAV"));
 
   // a mono WAV dropped into a folder by hand loads too (no SESSION.TXT)
   {
@@ -105,7 +121,8 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < frames; ++i) u16((uint16_t)(int16_t)(i - 2500));
     Fs().files["/TAPE/T009/B.WAV"] = w;
     files.Scan();
-    CHECK(files.StartLoad(9));
+    CHECK(files.Find("T009") >= 0);  // an old numbered tape is listed by its folder's name
+    CHECK(files.StartLoad("T009"));
     while (files.state() != TapeFiles::LOAD_DONE && files.busy()) { files.Step(); run(128, 0); }
     files.Ack();
     CHECK(deck.e.track(1).length == frames);
