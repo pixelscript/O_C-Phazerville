@@ -44,6 +44,7 @@
 
 #pragma once
 
+#include "../standalone/MidiClock.h"
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -57,62 +58,8 @@ static inline int16_t Sat16(int32_t x) {
   return x > 32767 ? 32767 : (x < -32768 ? -32768 : (int16_t)x);
 }
 
-// Follows a pulse clock (MIDI: 24 per beat). Tick times are estimated in
-// frames; tempo is smoothed and the tick grid is phase-locked to them.
-struct Clock {
-  bool locked = false;
-  bool start_pending = false;
-  bool gap = false;      // set when ticks resumed after a pause (the user clears it)
-  double period = 0;     // frames per tick
-  double grid = 0;       // frame of tick `tick` (smoothed)
-  double last_obs = -1e18;
-  int32_t tick = 0;
-  int32_t seen = 0;
-  int32_t n_avg = 0;
-  int tpb = 24;          // ticks per beat
-
-  int LockTicks() const { return tpb >= 12 ? 12 : 3; }
-  void Reset() { const int t = tpb; *this = Clock(); tpb = t; }
-
-  // returns true when the grid was reset (MIDI Start, or the first tick)
-  bool OnTick(double f) {
-    const double dt = f - last_obs;
-    const bool have_dt = seen > 0 && dt > 0;
-    last_obs = f;
-    ++seen;
-    if (have_dt) {
-      if (period > 0 && dt > 4.0 * period) {
-        gap = true;  // a pause (a stopped sequencer), not a tick: keep the tempo
-      } else if (!locked) {
-        ++n_avg;
-        period = (n_avg == 1) ? dt : period + (dt - period) / n_avg;
-        if (n_avg >= LockTicks()) locked = true;
-      } else if (dt > 2.5 * period || dt < 0.4 * period) {
-        locked = false;  // tempo jump: re-learn it
-        n_avg = 1;
-        period = dt;
-      } else {
-        period += (dt - period) / (tpb >= 12 ? 48.0 : 6.0);
-      }
-    }
-    if (start_pending || seen == 1) {
-      const bool was = start_pending || seen == 1;
-      start_pending = false;
-      tick = 0;
-      grid = f;
-      return was;
-    }
-    ++tick;
-    const double pred = grid + period;
-    grid = locked ? pred + (f - pred) * 0.1 : f;
-    return false;
-  }
-
-  // a clock that has gone quiet for a few ticks is no longer followed
-  bool Live(double now) const { return locked && now - last_obs < 4.0 * period * (tpb >= 12 ? 6 : 1) + 2400; }
-  double BeatPos(double frame) const { return (tick + (frame - grid) / period) / tpb; }
-  float Bpm(float sample_rate) const { return period > 0 ? (float)(60.0 * sample_rate / (period * tpb)) : 0.0f; }
-};
+// the MIDI / pulse clock follower, shared with the other standalone image
+using Clock = sa::MidiClock;
 
 // One sample slot. The UI fills in a slot that is not ready (the audio thread
 // ignores it), then posts CMD_SLOT_READY. Its memory is allocated per load.

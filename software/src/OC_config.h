@@ -29,9 +29,6 @@ static constexpr uint32_t OC_UI_TIMER_RATE   = 1000UL;
 static constexpr int OC_CORE_TIMER_PRIO = 80;  // yet higher
 static constexpr int OC_GPIO_ISR_PRIO   = 112; // higher
 static constexpr int OC_UI_TIMER_PRIO   = 128; // default
-// standalone apps' MIDI timer: above the audio ISR (208), below the core ISR
-static constexpr uint32_t kMidiPollUs = 200;
-static constexpr int kMidiPollPrio = 112;
 
 static constexpr unsigned long REDRAW_TIMEOUT_MS = 1;
 static constexpr uint32_t SCREENSAVER_TIMEOUT_S = 25; // default time out menu (in s)

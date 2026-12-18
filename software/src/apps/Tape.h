@@ -32,6 +32,8 @@
 #include "../tape/AudioTapeDeck.h"
 #include "../tape/TapeFiles.h"
 #include "../HSMIDI.h"
+#include "../standalone/MidiIn.h"
+#include "../standalone/StandaloneUI.h"
 
 extern "C" uint8_t external_psram_size;
 
@@ -90,7 +92,7 @@ public:
   // Every value that can be modulated has its own CV box, as in Phazerville:
   // a source (CV1-8, or none) and an amount (-100..+100%). One input can
   // drive any number of values.
-  struct CvAssign { int8_t src; int16_t amt; };  // src 0 = none; amt -500..+500 %
+  using CvAssign = sa::CvAssign;  // src 0 = none, 1-8 CV
   CvAssign cv_[CVD_COUNT];
   int cv_scroll_ = 0;  // CV In overview page
 
@@ -101,7 +103,8 @@ public:
   volatile float cv_volts_[kCvIns] = {};  // last readings, for the CV page
 
   // ---- settings (SD persistence comes in phase 7)
-  enum ClockSource : uint8_t { SRC_ANY, SRC_DIN, SRC_USB, SRC_HOST, SRC_COUNT };
+  enum ClockSource : uint8_t { SRC_ANY = sa::PORT_ANY, SRC_DIN = sa::PORT_DIN, SRC_USB = sa::PORT_USB,
+                              SRC_HOST = sa::PORT_HOST, SRC_COUNT = sa::PORT_COUNT };
   enum Setting : uint8_t {
     SET_QUANTIZE, SET_BEATS, SET_CLOCK_SRC, SET_FOLLOW, SET_MONITOR,
     SET_SPEED_MODE, SET_MOTOR, SET_OUTS, SET_LENGTH, SET_TRIG,
@@ -138,10 +141,7 @@ public:
   int set_scroll_ = 0;
 
   // Boot targets, matching the slot-0 boot menu buttons A/B/X/Y
-  static constexpr int kBootChoices = 4;
-  static constexpr const char *kBootNames[kBootChoices] = {
-    "A Phazerville+Audio", "B Phazerville MIDI", "X Tape", "Y Breaks"
-  };
+  static constexpr int kBootChoices = sa::kBootChoices;
 
   // ---- audio
   AudioTapeDeck *deck_ = nullptr;
@@ -256,9 +256,8 @@ public:
     f.printf("fitlength %d\ntrigq %d\n", fit_length_ ? 1 : 0, trig_quantize_ ? 1 : 0);
     f.printf("resetin %d\nresetto %d\nrestart %d\n", reset_in_, reset_as_played_ ? 1 : 0, restart_);
     f.printf("reverse %d\nmutecv %d\n", rev_in_time_ ? 1 : 0, mute_toggle_ ? 1 : 0);
-    f.print("cv");
-    for (int d = 0; d < CVD_COUNT; ++d) f.printf(" %d %d", cv_[d].src, cv_[d].amt);
-    f.print("\ntracks2");
+    sa::WriteCv(f, cv_, CVD_COUNT);
+    f.print("tracks2");
     for (int k = 0; k < kTracks; ++k)
       f.printf(" %d %d %d %d", (int)lroundf(track_speed_[k] * 1000.0f), track_rev_[k] ? 1 : 0,
                stutter_div_[k], stutter_pos_[k]);
@@ -313,14 +312,8 @@ public:
       } else if (!strncmp(line, "cvmap", 5)) {
         // the old one-input-one-destination format: dropped
       } else if (!strncmp(line, "cv ", 3)) {
-        const char *p = line + 2;
         have_cv = true;
-        for (int d = 0; d < CVD_COUNT; ++d) {
-          int src, amt, used = 0;
-          if (sscanf(p, " %d %d%n", &src, &amt, &used) != 2) break;
-          cv_read[d] = CvAssign{(int8_t)constrain(src, 0, kCvIns), (int16_t)constrain(amt, -500, 500)};
-          p += used;
-        }
+        sa::ParseCv(line + 2, cv_read, CVD_COUNT, kCvIns);
       } else if (!strncmp(line, "tracks2", 7)) {
         const char *p = line + 7;
         for (int k = 0; k < kTracks; ++k) {
@@ -480,18 +473,8 @@ public:
 
   // R encoder on a CV box: picks the source, or the amount while editing it
   void EditCvBox(int dest, int delta) {
-    CvAssign &a = cv_[dest];
-    if (amt_edit_) {
-      // finer near zero, coarser further out, so +/-500% is quick to reach
-      for (int n = delta < 0 ? -delta : delta; n > 0; --n) {
-        const int mag = a.amt < 0 ? -a.amt : a.amt;
-        const bool out = (delta > 0) == (a.amt >= 0);  // moving away from zero
-        const int step = (out ? mag : mag - 1) < 100 ? 5 : (out ? mag : mag - 1) < 200 ? 10 : 25;
-        a.amt = (int16_t)constrain(a.amt + (delta > 0 ? step : -step), -500, 500);
-      }
-    } else {
-      a.src = (int8_t)constrain(a.src + delta, 0, kCvIns);
-    }
+    if (amt_edit_) sa::StepCvAmount(cv_[dest], delta);
+    else sa::StepCvSource(cv_[dest], delta, kCvIns);
     MarkDirty();
   }
 
@@ -505,39 +488,13 @@ public:
   // label | value (bar or text) | CV box, as in Phazerville: the input's
   // number as a small icon (blank until assigned) and a vertical line showing
   // the modulation coming in right now
-  static constexpr int kValueX = 52, kBoxX = 112;
+  static constexpr int kValueX = sa::kValueX, kBoxX = sa::kBoxX;
 
   void DrawModRow(int row, const char *label, const char *text, int bar, int dest, int sel_col) const {
-    const int y = 13 + row * 10;
-    graphics.setPrintPos(2, y);
-    graphics.print(label);
-    if (bar >= 0) {
-      graphics.drawFrame(kValueX, y, 52, 7);
-      if (bar > 0) graphics.drawRect(kValueX + 1, y + 1, bar * 50 / 100, 5);
-    } else {
-      graphics.setPrintPos(kValueX, y);
-      graphics.print(text);
-    }
-    if (dest >= 0) {
-      const CvAssign &a = cv_[dest];
-      if (a.src) {
-        graphics.drawBitmap8(kBoxX, y, 8, PARAM_MAP_ICONS + 8 * a.src);
-        // ~4 px per volt (after the amount), up for positive, down for negative
-        const float v = cv_volts_[a.src - 1] * a.amt * 0.01f;
-        const int h = constrain((int)lroundf(v * 4.0f), -9, 9);
-        if (h) graphics.drawLine(kBoxX + 7, y + 4, kBoxX + 7, y + 4 - h);
-      } else if (sel_col == 1) {
-        graphics.drawFrame(kBoxX, y, 7, 7);  // an empty box, to show where it is
-      }
-    }
-    if (sel_col == 0) graphics.invertRect(0, y - 1, dest >= 0 ? kBoxX - 2 : 128, 9);
-    if (sel_col == 1) graphics.invertRect(kBoxX - 1, y - 1, 10, 9);
+    sa::DrawModRow(row, label, text, bar, dest >= 0 ? &cv_[dest] : nullptr, cv_volts_, sel_col);
   }
 
-  static void MoreBelow() {
-    graphics.drawLine(122, 60, 125, 63);
-    graphics.drawLine(125, 63, 128, 60);
-  }
+  static void MoreBelow() { sa::MoreBelow(); }
 
   void DrawTrackPage() const {
     static const char *const mods[tape::MOD_COUNT] = {"off", "scramble", "stutter"};
@@ -642,39 +599,9 @@ public:
   // Read-only overview: what's coming in on each input and what it drives.
   // (Assign CVs in the boxes next to each value on the Track / Tape FX pages.)
   void DrawCvPage() const {
-    char buf[16];
-    for (int r = 0; r < 5; ++r) {
-      const int i = cv_scroll_ + r;
-      if (i >= kCvIns) break;
-      const int y = 13 + r * 10;
-      graphics.setPrintPos(2, y);
-      graphics.print("CV");
-      graphics.print(i + 1);
-      // live input, -5..+5 V around a centre tick
-      const int v = constrain((int)lroundf(cv_volts_[i] * 2.0f), -10, 10);
-      graphics.drawVLine(31, y, 7);
-      if (v > 0) graphics.drawRect(32, y + 2, v, 3);
-      if (v < 0) graphics.drawRect(31 + v, y + 2, -v, 3);
-      int first = -1, count = 0;
-      for (int d = CVD_SPEED; d < CVD_COUNT; ++d) {
-        if (cv_[d].src == i + 1) {
-          if (first < 0) first = d;
-          ++count;
-        }
-      }
-      graphics.setPrintPos(46, y);
-      if (first < 0) {
-        graphics.print("-");
-      } else {
-        CvDestName(first, buf, sizeof(buf));
-        graphics.print(buf);
-        if (count > 1) {
-          graphics.print(" +");
-          graphics.print(count - 1);
-        }
-      }
-    }
-    if (cv_scroll_ + 5 < kCvIns) MoreBelow();
+    // (from CVD_SPEED: CVD_OFF is "no destination")
+    sa::DrawCvOverview(cv_scroll_, kCvIns, cv_volts_, cv_ + CVD_SPEED, CVD_COUNT - CVD_SPEED,
+                       [](int d, char *buf, size_t n) { CvDestName(d + CVD_SPEED, buf, n); });
   }
 
   void DrawFxPage() const {
@@ -860,30 +787,10 @@ public:
       default: break;
     }
   }
-  // MIDI is read on its own timer, ahead of the audio ISR, so ticks are
-  // stamped when they arrive (app Process now runs from the main loop)
-  IntervalTimer midi_timer_;
+  // MIDI: read on its own timer (shared with Breaks), passed to OnMidiRealtime
+  sa::MidiIn midi_in_;
   static AppTape *midi_app_;
-  static void MidiTimerISR() { if (midi_app_) midi_app_->ReadMidi(); }
-
-  void ReadMidi() {
-    // Read every port so their buffers don't fill; only listen to the
-    // chosen clock source. Everything except clock/start/stop is ignored.
-    const int src = clock_src_;
-    if (MIDI_Uses_Serial8) {
-      while (MIDI1.read()) {
-        if (src == SRC_ANY || src == SRC_DIN) OnMidiRealtime(MIDI1.getType());
-      }
-    }
-    while (usbMIDI.read()) {
-      if (src == SRC_ANY || src == SRC_USB) OnMidiRealtime(usbMIDI.getType());
-    }
-    for (int h = 0; h < 2; ++h) {
-      while (usbHostMIDI[h].read()) {
-        if (src == SRC_ANY || src == SRC_HOST) OnMidiRealtime(usbHostMIDI[h].getType());
-      }
-    }
-  }
+  static void OnMidi(uint8_t type) { if (midi_app_) midi_app_->OnMidiRealtime(type); }
 
   static const char *QuantizeName(int q) {
     static const char *const names[] = {"off", "beat", "bar", "2 bars", "4 bars"};
@@ -896,7 +803,6 @@ public:
       "Speed knob", "Motor", "Outs 5-8", "Loop length", "Trig timing",
       "Reset in", "Reset to", "Restart", "Reverse", "Mute CV"
     };
-    static const char *const sources[SRC_COUNT] = {"any", "DIN", "USB dev", "USB host"};
     static const char *const speed_modes[SPEED_MODE_COUNT] = {"smooth", "semitone", "ratios"};
     static const char *const motors[kMotors] = {"instant", "fast", "medium", "slow"};
     constexpr int kRows = 5;
@@ -910,7 +816,7 @@ public:
       switch (i) {
         case SET_QUANTIZE: graphics.print(QuantizeName(quantize_)); break;
         case SET_BEATS: graphics.print(beats_); break;
-        case SET_CLOCK_SRC: graphics.print(sources[clock_src_]); break;
+        case SET_CLOCK_SRC: graphics.print(sa::MidiPortName(clock_src_)); break;
         case SET_FOLLOW: graphics.print(follow_ ? "follow" : "ignore"); break;
         case SET_MONITOR: graphics.print(monitor_ ? "on" : "off"); break;
         case SET_SPEED_MODE: graphics.print(speed_modes[speed_mode_]); break;
@@ -1082,26 +988,13 @@ public:
   void DrawTabs() const {
     const int box = CursorBox();
     if (amt_edit_ && box >= 0) {
-      const CvAssign &a = cv_[box];
-      char buf[20];
-      snprintf(buf, sizeof(buf), "CV%d  %+d%%", a.src, a.amt);
-      graphics.setPrintPos(64 - (int)strlen(buf) * 3, 1);
-      graphics.print(buf);
-      graphics.invertRect(0, 0, 128, 10);
+      sa::DrawCvAmountHeader(cv_[box]);
       return;
     }
     char track_tab[6] = "TR A";
     track_tab[3] = "ABXY"[selected_];
     const char *const tabs[PAGE_COUNT] = {"", track_tab, "FX", "CV", "SD", "SET", "SYS"};
-    int x = 1;
-    for (int p = PAGE_TRACK; p < PAGE_COUNT; ++p) {
-      const int w = (int)strlen(tabs[p]) * 6;
-      graphics.setPrintPos(x, 1);
-      graphics.print(tabs[p]);
-      if (p == page_) graphics.invertRect(x - 1, 0, w + 1, 10);
-      x += w + 4;
-    }
-    graphics.drawHLine(0, 10, 128);
+    sa::DrawTabs(tabs, PAGE_TRACK, PAGE_COUNT, page_, 4);
   }
 
   void DrawHeader() const {
@@ -1211,41 +1104,18 @@ public:
   }
 
   void DrawSystem() const {
-    graphics.setPrintPos(1, 14);
-    graphics.print("PSRAM ");
+    char line[24] = "none!";
     if (external_psram_size) {
-      graphics.print((int)external_psram_size);
-      graphics.print("MB ");
-      PrintSeconds(frames_per_track_);
-      graphics.print("/trk");
-    } else {
-      graphics.print("none!");
+      const uint32_t tenths = (frames_per_track_ * 10u + kSampleRate / 2) / kSampleRate;
+      snprintf(line, sizeof(line), "%dMB %d.%ds/trk", (int)external_psram_size, (int)(tenths / 10),
+               (int)(tenths % 10));
     }
-    graphics.setPrintPos(1, 23);
-    graphics.print("CPU ");
-    graphics.print((int)AudioProcessorUsage());
-    graphics.print("% max ");
-    graphics.print((int)AudioProcessorUsageMax());
-    graphics.print("%");
-
-    graphics.setPrintPos(1, 33);
-    graphics.print("Boot into:");
-    graphics.setPrintPos(7, 43);
-    graphics.print(kBootNames[boot_cursor_]);
-    graphics.invertRect(1, 42, 126, 9);
-    graphics.setPrintPos(1, 55);
-    graphics.print("Z: save + restart");
+    sa::DrawSystemPage(line, boot_cursor_);
   }
 
   // Store the boot choice in the shared calibration block (only the
   // bootchoice bits change) and reset; slot 0 then jumps to the chosen slot.
-  void SwitchFirmware(int choice) {
-    AudioNoInterrupts();
-    OC::calibration_data.set_bootchoice(choice);
-    OC::calibration_save();
-    SCB_AIRCR = 0x05FA0004;
-    while (true) { }
-  }
+  void SwitchFirmware(int choice) { sa::SwitchFirmware(choice); }
 
   void Post(tape::CommandType type, int track, int32_t arg = 0) {
     if (deck_) deck_->Post(type, track, arg);
@@ -1300,7 +1170,6 @@ public:
   }
 };
 
-constexpr const char *AppTape::kBootNames[];
 constexpr int AppTape::kMotorRate[];
 constexpr float AppTape::kRatios[];
 constexpr int AppTape::kRestartBars[];
@@ -1314,8 +1183,7 @@ FLASHMEM void AppTape::Init() {
   SetupAudio();
   if (deck_) {
     midi_app_ = this;
-    midi_timer_.begin(MidiTimerISR, kMidiPollUs);
-    midi_timer_.priority(kMidiPollPrio);
+    midi_in_.Begin(OnMidi, &clock_src_);
     files_.Init(deck_, kSampleRate);
   }
 }

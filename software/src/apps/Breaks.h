@@ -37,6 +37,8 @@
 #include "../breaks/BreakFiles.h"
 #include "../breaks/BreakProjects.h"
 #include "../HSMIDI.h"
+#include "../standalone/MidiIn.h"
+#include "../standalone/StandaloneUI.h"
 
 extern "C" uint8_t external_psram_size;
 
@@ -56,9 +58,9 @@ public:
     CVD_VOLUME, CVD_SHUFFLE, CVD_REPEAT, CVD_REVERSE, CVD_FILTER, CVD_BITS, CVD_RATE, CVD_COMP,
     CVD_SLOT, CVD_LEVEL_A, CVD_LEVEL_B, CVD_LEVEL_X, CVD_LEVEL_Y, CVD_REPEAT_DIV, CVD_COUNT
   };
-  struct CvAssign { int8_t src; int16_t amt; };  // src 0 none, 1-8 CV, 9 LFO; amt -500..+500 %
+  using CvAssign = sa::CvAssign;  // src 0 none, 1-8 CV, 9 LFO
   CvAssign cv_[CVD_COUNT];
-  static constexpr int kSrcLfo = kCvIns + 1;
+  static constexpr int kSrcLfo = sa::kSrcLfo;
   volatile float cv_volts_[kCvIns + 1] = {};  // (the last: the LFO, as -5..+5 V)
 
   // ---- the LFO: a mod source synced to the loop
@@ -78,7 +80,8 @@ public:
   };
 
   // ---- settings page rows
-  enum ClockPort : uint8_t { PORT_ANY, PORT_DIN, PORT_USB, PORT_HOST, PORT_COUNT };
+  enum ClockPort : uint8_t { PORT_ANY = sa::PORT_ANY, PORT_DIN = sa::PORT_DIN, PORT_USB = sa::PORT_USB,
+                            PORT_HOST = sa::PORT_HOST, PORT_COUNT = sa::PORT_COUNT };
   enum Setting : uint8_t {
     SET_SLOTS, SET_CLOCK_PORT, SET_TEMPO, SET_BPM, SET_FOLLOW, SET_BPB, SET_LENGTH, SET_SLICE, SET_SHUFFLE_MODE,
     SET_REROLL, SET_SWITCH, SET_STRETCH, SET_GRAIN, SET_NORMALISE, SET_MONO, SET_TRIM, SET_PPQN,
@@ -104,10 +107,7 @@ public:
   char saved_paths_[kSlots][128] = {};
 
   // Boot targets, matching the slot-0 boot menu buttons A/B/X/Y
-  static constexpr int kBootChoices = 4;
-  static constexpr const char *kBootNames[kBootChoices] = {
-    "A Phazerville+Audio", "B Phazerville MIDI", "X Tape", "Y Breaks"
-  };
+  static constexpr int kBootChoices = sa::kBootChoices;
 
   // ---- audio
   AudioBreakDeck *deck_ = nullptr;
@@ -239,9 +239,7 @@ public:
              trim_bars_ ? 1 : 0);
     f.printf("tr %d %d %d %d\n", tr_job_[0], tr_job_[1], tr_job_[2], tr_job_[3]);
     f.printf("lfo %d %d\n", lfo_rate_, lfo_shape_);
-    f.print("cv");
-    for (int d = 0; d < CVD_COUNT; ++d) f.printf(" %d %d", cv_[d].src, cv_[d].amt);
-    f.print("\n");
+    sa::WriteCv(f, cv_, CVD_COUNT);
     for (int s = 0; s < kSlots; ++s) {
       const char *sp = files_.file(s).path[0] ? files_.file(s).path : saved_paths_[s];
       if (sp[0]) f.printf("slot %d %s\n", s, sp);
@@ -283,13 +281,7 @@ public:
         const int jobs[4] = {a, b, c, d};
         for (int i = 0; i < 4; ++i) tr_job_[i] = constrain(jobs[i], 0, (int)TR_JOB_COUNT - 1);
       } else if (!strncmp(line, "cv ", 3)) {
-        const char *q = line + 2;
-        for (int k = 0; k < CVD_COUNT; ++k) {
-          int src, amt, used = 0;
-          if (sscanf(q, " %d %d%n", &src, &amt, &used) != 2) break;
-          cv_[k] = CvAssign{(int8_t)constrain(src, 0, kSrcLfo), (int16_t)constrain(amt, -500, 500)};
-          q += used;
-        }
+        sa::ParseCv(line + 2, cv_, CVD_COUNT, kSrcLfo);
       } else if (sscanf(line, "slot %d %n", &a, &b) == 1 && a >= 0 && a < kSlots) {
         snprintf(saved_paths_[a], sizeof(saved_paths_[a]), "%s", line + b);
       } else if (sscanf(line, "on %d", &a) == 1) {
@@ -493,43 +485,17 @@ public:
   }
 
   // ---- drawing helpers (as in Tape: label | value | CV box)
-  static constexpr int kValueX = 52, kBoxX = 112;
+  static constexpr int kValueX = sa::kValueX, kBoxX = sa::kBoxX;
 
-  static void MoreBelow() {
-    graphics.drawLine(122, 60, 125, 63);
-    graphics.drawLine(125, 63, 128, 60);
-  }
+  static void MoreBelow() { sa::MoreBelow(); }
 
   void DrawModRow(int row, const char *label, const char *text, int bar, int dest, int sel_col) const {
-    const int y = 13 + row * 10;
-    graphics.setPrintPos(2, y);
-    graphics.print(label);
-    if (bar >= 0) {
-      graphics.drawFrame(kValueX, y, 52, 7);
-      if (bar > 0) graphics.drawRect(kValueX + 1, y + 1, bar * 50 / 100, 5);
-    } else {
-      graphics.setPrintPos(kValueX, y);
-      graphics.print(text);
-    }
-    if (dest >= 0) {
-      const CvAssign &a = cv_[dest];
-      if (a.src) {
-        graphics.drawBitmap8(kBoxX, y, 8, a.src == kSrcLfo ? kLfoIcon : PARAM_MAP_ICONS + 8 * a.src);
-        const float v = cv_volts_[a.src - 1] * a.amt * 0.01f;
-        const int h = constrain((int)lroundf(v * 4.0f), -9, 9);
-        if (h) graphics.drawLine(kBoxX + 7, y + 4, kBoxX + 7, y + 4 - h);
-      } else if (sel_col == 1) {
-        graphics.drawFrame(kBoxX, y, 7, 7);
-      }
-    }
-    if (sel_col == 0) graphics.invertRect(0, y - 1, dest >= 0 ? kBoxX - 2 : 128, 9);
-    if (sel_col == 1) graphics.invertRect(kBoxX - 1, y - 1, 10, 9);
+    sa::DrawModRow(row, label, text, bar, dest >= 0 ? &cv_[dest] : nullptr, cv_volts_, sel_col);
   }
 
   static int Pct(int32_t v) { return (int)((v + 5) / 10); }
 
   // "L", in PARAM_MAP_ICONS' style, for a box the LFO drives
-  static constexpr uint8_t kLfoIcon[8] = {0x00, 0x00, 0x00, 0x3e, 0x20, 0x20, 0x00, 0x00};
 
   // ---- FX page
   static int FxParam(int row) {
@@ -563,18 +529,8 @@ public:
   }
 
   void EditCvBox(int dest, int delta) {
-    CvAssign &a = cv_[dest];
-    if (amt_edit_) {
-      for (int n = delta < 0 ? -delta : delta; n > 0; --n) {
-        const int mag = a.amt < 0 ? -a.amt : a.amt;
-        const bool out = (delta > 0) == (a.amt >= 0);
-        const int m = out ? mag : mag - 1;
-        const int step = m < 100 ? 5 : m < 200 ? 10 : 25;
-        a.amt = (int16_t)constrain(a.amt + (delta > 0 ? step : -step), -500, 500);
-      }
-    } else {
-      a.src = (int8_t)constrain(a.src + delta, 0, kSrcLfo);
-    }
+    if (amt_edit_) sa::StepCvAmount(cv_[dest], delta);
+    else sa::StepCvSource(cv_[dest], delta, kSrcLfo);
     MarkDirty();
   }
 
@@ -663,33 +619,8 @@ public:
   }
 
   void DrawCvPage() const {
-    for (int r = 0; r < 5; ++r) {
-      const int i = cv_scroll_ + r;
-      if (i > kCvIns) break;
-      const int y = 13 + r * 10;
-      graphics.setPrintPos(2, y);
-      if (i == kCvIns) {
-        graphics.print("LFO");
-      } else {
-        graphics.print("CV");
-        graphics.print(i + 1);
-      }
-      const int v = constrain((int)lroundf(cv_volts_[i] * 2.0f), -10, 10);
-      graphics.drawVLine(31, y, 7);
-      if (v > 0) graphics.drawRect(32, y + 2, v, 3);
-      if (v < 0) graphics.drawRect(31 + v, y + 2, -v, 3);
-      int first = -1, count = 0;
-      for (int d = 0; d < CVD_COUNT; ++d)
-        if (cv_[d].src == i + 1) { if (first < 0) first = d; ++count; }
-      graphics.setPrintPos(46, y);
-      if (first < 0) {
-        graphics.print("-");
-      } else {
-        graphics.print(CvDestName(first));
-        if (count > 1) { graphics.print(" +"); graphics.print(count - 1); }
-      }
-    }
-    if (cv_scroll_ + 5 < kCvIns + 1) MoreBelow();
+    sa::DrawCvOverview(cv_scroll_, kCvIns + 1, cv_volts_, cv_, CVD_COUNT,
+                       [](int d, char *buf, size_t n) { snprintf(buf, n, "%s", CvDestName(d)); });
   }
 
   // ---- SD page
@@ -781,7 +712,6 @@ public:
       "Reroll", "Switch", "Stretch", "Grain", "Normalise", "Load as", "Trim to", "Clock PPQN",
       "TR1", "TR2", "TR3", "TR4"
     };
-    static const char *const ports[PORT_COUNT] = {"any", "DIN", "USB dev", "USB host"};
     static const char *const slices[] = {"1/4", "1/8", "1/16"};
     static const char *const switches[] = {"next bar", "next beat", "instant"};
     for (int row = 0; row < 5; ++row) {
@@ -793,7 +723,7 @@ public:
       graphics.setPrintPos(66, y);
       switch (i) {
         case SET_SLOTS: graphics.print(p_[P_LAYER] ? "layer" : "switch"); break;
-        case SET_CLOCK_PORT: graphics.print(ports[clock_port_]); break;
+        case SET_CLOCK_PORT: graphics.print(sa::MidiPortName(clock_port_)); break;
         case SET_TEMPO: graphics.print(TempoName(p_[P_TEMPO_SRC])); break;
         case SET_BPM:
           if (!p_[P_BPM]) graphics.print("sample");
@@ -882,42 +812,16 @@ public:
 
   // ---- system page
   void DrawSystem() const {
-    graphics.setPrintPos(1, 14);
-    graphics.print("PSRAM ");
+    char line[24] = "none!";
     if (external_psram_size) {
       // what's free, as seconds of 44.1k stereo / mono
-      graphics.print((int)external_psram_size);
-      graphics.print("MB free ");
-      const float st = files_.free_seconds(2), mo = files_.free_seconds(1);
-      graphics.print((int)st);
-      graphics.print("s/");
-      graphics.print((int)mo);
-      graphics.print("s");
-    } else {
-      graphics.print("none!");
+      snprintf(line, sizeof(line), "%dMB free %ds/%ds", (int)external_psram_size,
+               (int)files_.free_seconds(2), (int)files_.free_seconds(1));
     }
-    graphics.setPrintPos(1, 23);
-    graphics.print("CPU ");
-    graphics.print((int)AudioProcessorUsage());
-    graphics.print("% max ");
-    graphics.print((int)AudioProcessorUsageMax());
-    graphics.print("%");
-    graphics.setPrintPos(1, 33);
-    graphics.print("Boot into:");
-    graphics.setPrintPos(7, 43);
-    graphics.print(kBootNames[boot_cursor_]);
-    graphics.invertRect(1, 42, 126, 9);
-    graphics.setPrintPos(1, 55);
-    graphics.print("Z: save + restart");
+    sa::DrawSystemPage(line, boot_cursor_);
   }
 
-  void SwitchFirmware(int choice) {
-    AudioNoInterrupts();
-    OC::calibration_data.set_bootchoice(choice);
-    OC::calibration_save();
-    SCB_AIRCR = 0x05FA0004;
-    while (true) { }
-  }
+  void SwitchFirmware(int choice) { sa::SwitchFirmware(choice); }
 
   // ---- main page
   static char SourceGlyph(breaks::TempoSrc s) {
@@ -932,27 +836,13 @@ public:
   void DrawTabs() const {
     const int box = CursorBox();
     if (amt_edit_ && box >= 0) {
-      const CvAssign &a = cv_[box];
-      char buf[20];
-      if (a.src == kSrcLfo) snprintf(buf, sizeof(buf), "LFO  %+d%%", a.amt);
-      else snprintf(buf, sizeof(buf), "CV%d  %+d%%", a.src, a.amt);
-      graphics.setPrintPos(64 - (int)strlen(buf) * 3, 1);
-      graphics.print(buf);
-      graphics.invertRect(0, 0, 128, 10);
+      sa::DrawCvAmountHeader(cv_[box]);
       return;
     }
     char sd_tab[6] = "SD>A";
     sd_tab[3] = "ABXY"[target_];
     const char *const tabs[PAGE_COUNT] = {"", "FX", "CV", sd_tab, "PRJ", "SET", "SYS"};
-    int x = 1;
-    for (int p = PAGE_FX; p < PAGE_COUNT; ++p) {
-      const int w = (int)strlen(tabs[p]) * 6;
-      graphics.setPrintPos(x, 1);
-      graphics.print(tabs[p]);
-      if (p == page_) graphics.invertRect(x - 1, 0, w + 1, 10);
-      x += w + 5;
-    }
-    graphics.drawHLine(0, 10, 128);
+    sa::DrawTabs(tabs, PAGE_FX, PAGE_COUNT, page_, 5);
   }
 
   void DrawHeader() const {
@@ -1171,28 +1061,10 @@ public:
       default: break;
     }
   }
-  // MIDI is read on its own timer, ahead of the audio ISR, so ticks are
-  // stamped when they arrive (app Process now runs from the main loop)
-  IntervalTimer midi_timer_;
+  // MIDI: read on its own timer (shared with Tape), passed to OnMidiRealtime
+  sa::MidiIn midi_in_;
   static AppBreaks *midi_app_;
-  static void MidiTimerISR() { if (midi_app_) midi_app_->ReadMidi(); }
-
-  void ReadMidi() {
-    const int src = clock_port_;
-    if (MIDI_Uses_Serial8) {
-      while (MIDI1.read()) {
-        if (src == PORT_ANY || src == PORT_DIN) OnMidiRealtime(MIDI1.getType());
-      }
-    }
-    while (usbMIDI.read()) {
-      if (src == PORT_ANY || src == PORT_USB) OnMidiRealtime(usbMIDI.getType());
-    }
-    for (int h = 0; h < 2; ++h) {
-      while (usbHostMIDI[h].read()) {
-        if (src == PORT_ANY || src == PORT_HOST) OnMidiRealtime(usbHostMIDI[h].getType());
-      }
-    }
-  }
+  static void OnMidi(uint8_t type) { if (midi_app_) midi_app_->OnMidiRealtime(type); }
 
   void ProcessGates(OC::IOFrame *io) {
     // Process runs from the main loop, behind the audio: stamp edges with the
@@ -1261,12 +1133,10 @@ public:
   }
 };
 
-constexpr const char *AppBreaks::kBootNames[];
 constexpr int AppBreaks::kLengths[];
 constexpr int AppBreaks::kGrains[];
 constexpr int AppBreaks::kPpqns[];
 constexpr float AppBreaks::kLfoBeats[];
-constexpr uint8_t AppBreaks::kLfoIcon[];
 
 AppBreaks *AppBreaks::midi_app_ = nullptr;
 
@@ -1279,8 +1149,7 @@ FLASHMEM void AppBreaks::Init() {
   SetupAudio();
   if (deck_) {
     midi_app_ = this;
-    midi_timer_.begin(MidiTimerISR, kMidiPollUs);
-    midi_timer_.priority(kMidiPollPrio);
+    midi_in_.Begin(OnMidi, &clock_port_);
     files_.Init(deck_, slots_, kSampleRate, PsramPool());
     // the samples the slots had last time, ready but not playing
     Post(breaks::CMD_WAIT_START, 0, 0);

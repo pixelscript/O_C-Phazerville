@@ -314,6 +314,10 @@ g++ -O2 -std=c++17 -Wall -o /tmp/bet break_engine_test.cpp && /tmp/bet
 g++ -O2 -std=c++17 -Wall -I. -o /tmp/bft break_files_test.cpp && /tmp/bft
 ```
 
+Code shared with Tape (the MIDI clock follower, MIDI input, CV boxes, menu
+tabs, CV page and System page) is in `software/src/standalone/`. A change
+there changes both apps, so build and test both.
+
 ### Licence
 
 The time stretcher (`software/src/breaks/BreakStretch.h`) is a port of

@@ -68,6 +68,7 @@
 
 #pragma once
 
+#include "../standalone/MidiClock.h"
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -206,76 +207,8 @@ struct Track {
   }
 };
 
-// Follows MIDI clock (24 ticks per quarter note). Tick times are estimated in
-// frames; tempo is smoothed and the tick grid is phase-locked to them.
-struct Clock {
-  bool locked = false;       // tempo known
-  bool start_pending = false;
-  double period = 0;         // frames per tick
-  double grid = 0;           // frame of tick `tick` (smoothed)
-  double last_obs = 0;       // frame of the last tick as observed
-  int32_t tick = 0;          // ticks since MIDI Start (or since we joined)
-  int32_t seen = 0;
-  int32_t n_avg = 0;
-  double held = 0;           // tempo kept through a pause (frames per tick), 0 = none
-  int32_t held_ok = 0;       // ticks since the pause that matched it
-
-  static constexpr int kLockTicks = 12;
-
-  void Reset() { *this = Clock(); }
-  // the clock went quiet: free timing, but remember the tempo for its return
-  void Pause() { const double p = locked ? period : held; Reset(); held = p; }
-
-  // returns true when the tick grid was reset by a MIDI Start
-  bool OnTick(double f) {
-    const double dt = f - last_obs;
-    const bool have_dt = seen > 0 && dt > 0;
-    last_obs = f;
-    ++seen;
-    if (have_dt) {
-      if (held > 0) {
-        // back from a pause: two ticks at the old tempo and it's locked again
-        if (fabs(dt - held) < 0.03 * held) {
-          if (++held_ok >= 2) { period = held; locked = true; held = 0; }
-        } else {
-          held = 0;  // a new tempo: learn it
-          n_avg = 1;
-          period = dt;
-        }
-      } else if (locked && dt > 4.0 * period) {
-        // a short pause (a stopped sequencer), not a tick: keep the tempo
-      } else if (!locked) {
-        ++n_avg;
-        period = (n_avg == 1) ? dt : period + (dt - period) / n_avg;
-        if (n_avg >= kLockTicks) locked = true;
-      } else if (dt > 2.5 * period || dt < 0.4 * period) {
-        // tempo jump: re-learn it
-        locked = false;
-        n_avg = 1;
-        period = dt;
-      } else {
-        period += (dt - period) / 48.0;
-      }
-    }
-    if (start_pending || seen == 1) {
-      const bool was_start = start_pending;
-      start_pending = false;
-      tick = 0;
-      grid = f;
-      return was_start;
-    }
-    ++tick;
-    const double pred = grid + period;
-    grid = locked ? pred + (f - pred) * 0.1 : f;
-    return false;
-  }
-
-  double TickPos(int64_t frame) const { return tick + ((double)frame - grid) / period; }
-  double FrameOf(double t) const { return grid + (t - tick) * period; }
-  float Bpm(uint32_t sample_rate) const {
-    return period > 0 ? (float)(60.0 * sample_rate / (period * 24.0)) : 0.0f;
-  }
-};
+// the MIDI / pulse clock follower, shared with the other standalone image
+using Clock = sa::MidiClock;
 
 // Commands sent from the UI. Applied at the start of an audio block.
 enum CommandType : uint8_t {

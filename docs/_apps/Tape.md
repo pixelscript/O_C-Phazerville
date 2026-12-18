@@ -318,3 +318,7 @@ cd software/test/tape
 c++ -std=c++17 -fsanitize=undefined tape_engine_test.cpp -o t && ./t
 c++ -std=c++17 -I. -DTAPE_HOST_TEST tape_files_test.cpp -o f && ./f
 ```
+
+Code shared with Breaks (the MIDI clock follower, MIDI input, CV boxes, menu
+tabs, CV page and System page) is in `software/src/standalone/`. A change
+there changes both apps, so build and test both.
