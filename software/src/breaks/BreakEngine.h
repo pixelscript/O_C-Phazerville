@@ -45,6 +45,7 @@
 #pragma once
 
 #include "../standalone/MidiClock.h"
+#include "../standalone/Lfo.h"
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -152,24 +153,16 @@ struct Mods {
   int8_t slot = -1;
 };
 
-// An LFO, -1..+1 at `phase` (0..1) of cycle `cycle`
-enum LfoShape : uint8_t { LFO_SINE, LFO_TRI, LFO_SAW_UP, LFO_SAW_DOWN, LFO_SQUARE, LFO_RANDOM, LFO_SHAPES };
-inline float Lfo(int shape, double phase, int64_t cycle) {
-  const float p = (float)(phase - floor(phase));
-  switch (shape) {
-    case LFO_TRI: return p < 0.5f ? 4.0f * p - 1.0f : 3.0f - 4.0f * p;
-    case LFO_SAW_UP: return 2.0f * p - 1.0f;
-    case LFO_SAW_DOWN: return 1.0f - 2.0f * p;
-    case LFO_SQUARE: return p < 0.5f ? 1.0f : -1.0f;
-    case LFO_RANDOM: {
-      // a new value each cycle (sample and hold)
-      uint32_t h = (uint32_t)cycle * 0x9E3779B1u + 0x7F4A7C15u;
-      h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13;
-      return (h >> 8) * (2.0f / 16777216.0f) - 1.0f;
-    }
-    default: return sinf(6.2831853f * p);
-  }
-}
+// the LFO, shared with Tape
+using sa::LfoShape;
+using sa::Lfo;
+using sa::LFO_SINE;
+using sa::LFO_TRI;
+using sa::LFO_SAW_UP;
+using sa::LFO_SAW_DOWN;
+using sa::LFO_SQUARE;
+using sa::LFO_RANDOM;
+using sa::LFO_SHAPES;
 
 class BreakEngine {
 public:

@@ -34,6 +34,7 @@
 #include "../HSMIDI.h"
 #include "../standalone/MidiIn.h"
 #include "../standalone/StandaloneUI.h"
+#include "../standalone/Lfo.h"
 
 extern "C" uint8_t external_psram_size;
 
@@ -100,19 +101,25 @@ public:
   void InitCvDefaults() {
     for (int d = 0; d < CVD_COUNT; ++d) cv_[d] = CvAssign{0, 100};
   }
-  volatile float cv_volts_[kCvIns] = {};  // last readings, for the CV page
+  volatile float cv_volts_[kCvIns + 1] = {};  // last readings, for the CV page (the last: the LFO)
+  static constexpr int kSrcLfo = sa::kSrcLfo;
 
   // ---- settings (SD persistence comes in phase 7)
   enum ClockSource : uint8_t { SRC_ANY = sa::PORT_ANY, SRC_DIN = sa::PORT_DIN, SRC_USB = sa::PORT_USB,
                               SRC_HOST = sa::PORT_HOST, SRC_COUNT = sa::PORT_COUNT };
   enum Setting : uint8_t {
-    SET_QUANTIZE, SET_BEATS, SET_CLOCK_SRC, SET_FOLLOW, SET_MONITOR,
+    SET_QUANTIZE, SET_BEATS, SET_CLOCK_SRC, SET_PULSE_IN, SET_PPQN, SET_FOLLOW, SET_MONITOR,
     SET_SPEED_MODE, SET_MOTOR, SET_OUTS, SET_LENGTH, SET_TRIG,
     SET_RESET_IN, SET_RESET_TO, SET_RESTART, SET_REVERSE, SET_MUTE_CV, SET_COUNT
   };
   // getting back in line: a CV input that resets every loop, what a reset
   // does, and an automatic reset every N bars of MIDI clock
   int reset_in_ = 0;           // 0 = off, 1..8 = CV input
+  int pulse_in_ = 0;           // pulse clock: 0 = off (MIDI clock), 1..8 = CV input
+  int ppqn_ = 4;               // its pulses a beat
+  bool pulse_high_ = false;    // pulse input above threshold
+  int lfo_rate_ = sa::kLfoDefaultRate;
+  int lfo_shape_ = sa::LFO_SINE;
   bool reset_as_played_ = false;
   int restart_ = 0;            // index into kRestartBars
   static constexpr int kRestartBars[] = {0, 1, 2, 4, 8};
@@ -218,6 +225,7 @@ public:
     Post(tape::CMD_QUANTIZE, 0, quantize_);
     Post(tape::CMD_BEATS, 0, beats_);
     Post(tape::CMD_FOLLOW, 0, follow_);
+    Post(tape::CMD_PULSE, 0, pulse_in_ ? ppqn_ : 0);
     Post(tape::CMD_MONITOR, 0, monitor_);
     Post(tape::CMD_FIT_LENGTH, 0, fit_length_);
     Post(tape::CMD_TRIG_QUANTIZE, 0, trig_quantize_);
@@ -256,6 +264,7 @@ public:
     f.printf("fitlength %d\ntrigq %d\n", fit_length_ ? 1 : 0, trig_quantize_ ? 1 : 0);
     f.printf("resetin %d\nresetto %d\nrestart %d\n", reset_in_, reset_as_played_ ? 1 : 0, restart_);
     f.printf("reverse %d\nmutecv %d\n", rev_in_time_ ? 1 : 0, mute_toggle_ ? 1 : 0);
+    f.printf("pulse %d %d\nlfo %d %d\n", pulse_in_, ppqn_, lfo_rate_, lfo_shape_);
     sa::WriteCv(f, cv_, CVD_COUNT);
     f.print("tracks2");
     for (int k = 0; k < kTracks; ++k)
@@ -284,9 +293,16 @@ public:
     while (f.available()) {
       const size_t n = f.readBytesUntil('\n', line, sizeof(line) - 1);
       line[n] = 0;
-      int v = 0;
+      int v = 0, v2 = 0;
       if (sscanf(line, "version %d", &v) == 1) version = v;
       else if (sscanf(line, "resetin %d", &v) == 1) reset_in_ = constrain(v, 0, kCvIns);
+      else if (sscanf(line, "pulse %d %d", &v, &v2) == 2) {
+        pulse_in_ = constrain(v, 0, kCvIns);
+        ppqn_ = PpqnAt(PpqnIndex(v2));
+      } else if (sscanf(line, "lfo %d %d", &v, &v2) == 2) {
+        lfo_rate_ = constrain(v, 0, sa::kLfoRates - 1);
+        lfo_shape_ = constrain(v2, 0, (int)sa::LFO_SHAPES - 1);
+      }
       else if (sscanf(line, "resetto %d", &v) == 1) reset_as_played_ = v != 0;
       else if (sscanf(line, "restart %d", &v) == 1) restart_ = constrain(v, 0, kRestartOptions - 1);
       else if (sscanf(line, "reverse %d", &v) == 1) rev_in_time_ = v != 0;
@@ -313,7 +329,7 @@ public:
         // the old one-input-one-destination format: dropped
       } else if (!strncmp(line, "cv ", 3)) {
         have_cv = true;
-        sa::ParseCv(line + 2, cv_read, CVD_COUNT, kCvIns);
+        sa::ParseCv(line + 2, cv_read, CVD_COUNT, kSrcLfo);
       } else if (!strncmp(line, "tracks2", 7)) {
         const char *p = line + 7;
         for (int k = 0; k < kTracks; ++k) {
@@ -444,8 +460,12 @@ public:
       default: return -1;
     }
   }
-  int FxRowDest(int row) const { return row == 0 ? (int)CVD_SPEED : CVD_FX + row - 1; }
-  static constexpr int kFxRows = 1 + tape::FX_COUNT;
+  // rows: the global speed, the tape FX, then the LFO's rate and shape (no CV box)
+  static constexpr int kFxLfoRate = 1 + tape::FX_COUNT, kFxLfoShape = kFxLfoRate + 1;
+  static constexpr int kFxRows = kFxLfoShape + 1;
+  int FxRowDest(int row) const {
+    return row == 0 ? (int)CVD_SPEED : row < kFxLfoRate ? CVD_FX + row - 1 : -1;
+  }
 
   // cursor stops in a row: the value, then the CV source, then its amount
   int Stops(int dest) const { return dest < 0 ? 1 : 2; }  // the value, then its CV box
@@ -474,7 +494,7 @@ public:
   // R encoder on a CV box: picks the source, or the amount while editing it
   void EditCvBox(int dest, int delta) {
     if (amt_edit_) sa::StepCvAmount(cv_[dest], delta);
-    else sa::StepCvSource(cv_[dest], delta, kCvIns);
+    else sa::StepCvSource(cv_[dest], delta, kSrcLfo);
     MarkDirty();
   }
 
@@ -600,7 +620,7 @@ public:
   // (Assign CVs in the boxes next to each value on the Track / Tape FX pages.)
   void DrawCvPage() const {
     // (from CVD_SPEED: CVD_OFF is "no destination")
-    sa::DrawCvOverview(cv_scroll_, kCvIns, cv_volts_, cv_ + CVD_SPEED, CVD_COUNT - CVD_SPEED,
+    sa::DrawCvOverview(cv_scroll_, kCvIns + 1, cv_volts_, cv_ + CVD_SPEED, CVD_COUNT - CVD_SPEED,
                        [](int d, char *buf, size_t n) { CvDestName(d + CVD_SPEED, buf, n); });
   }
 
@@ -617,6 +637,10 @@ public:
         FormatSpeed(buf + 1, sizeof(buf) - 1, speed_mag_);
         buf[0] = reverse_ ? '<' : ' ';
         DrawModRow(r, "Speed", buf, -1, FxRowDest(i), sel);
+      } else if (i == kFxLfoRate) {
+        DrawModRow(r, "LFO rate", sa::LfoRateName(lfo_rate_), -1, -1, sel);
+      } else if (i == kFxLfoShape) {
+        DrawModRow(r, "LFO shape", sa::LfoShapeName(lfo_shape_), -1, -1, sel);
       } else {
         DrawModRow(r, labels[i - 1], nullptr, fx_[i - 1], FxRowDest(i), sel);
       }
@@ -709,11 +733,14 @@ public:
   void ProcessCv(OC::IOFrame *io) {
     const auto &pv = io->cv.pitch_values;
     tape::Mods m;
-    float volts[kCvIns];
+    float volts[kCvIns + 1];
     for (int i = 0; i < kCvIns; ++i) {
       volts[i] = Volts(pv[i], 0.03f);
       cv_volts_[i] = volts[i];
     }
+    // the LFO, after CV8: on the clock's beat (or the first loop's bar)
+    volts[kCvIns] = sa::LfoVolts(lfo_shape_, lfo_rate_, deck_->engine().lfo_beat());
+    cv_volts_[kCvIns] = volts[kCvIns];
     for (int d = CVD_SPEED; d < CVD_MUTE; ++d) {
       const CvAssign a = cv_[d];
       if (!a.src) continue;
@@ -733,7 +760,7 @@ public:
         mute_gate_[k] = false;
         continue;
       }
-      float v = pv[a.src - 1] * (1.0f / kVolt);
+      const float v = volts[a.src - 1];
       const bool was = mute_gate_[k];
       if (!was && v > 1.0f) mute_gate_[k] = true;
       else if (was && v < 0.5f) mute_gate_[k] = false;
@@ -745,6 +772,19 @@ public:
       }
     }
     deck_->SetCv(m);
+
+    // pulse clock: rising edges above 1 V, stamped with their core tick's time
+    // (Process runs from the main loop, behind the audio)
+    if (pulse_in_) {
+      const float v = pv[pulse_in_ - 1] * (1.0f / kVolt);
+      if (!pulse_high_ && v > 1.0f) {
+        pulse_high_ = true;
+        const uint16_t age = (uint16_t)((uint16_t)OC::CORE::ticks - OC::CORE::process_tick);
+        deck_->ClockEvent(AudioTapeDeck::CLOCK_PULSE, micros() - (uint32_t)age * OC_CORE_TIMER_RATE);
+      } else if (pulse_high_ && v < 0.5f) {
+        pulse_high_ = false;
+      }
+    }
 
     // reset input: rising edge above 1 V (falls back below 0.5 V to re-arm)
     if (reset_in_) {
@@ -780,10 +820,10 @@ public:
   // ---- MIDI realtime messages, read in the core ISR
   void OnMidiRealtime(uint8_t type) {
     switch (type) {
-      case 0xF8: deck_->ClockEvent(AudioTapeDeck::CLOCK_TICK); break;
-      case 0xFA: deck_->ClockEvent(AudioTapeDeck::CLOCK_START); break;
-      case 0xFB: deck_->ClockEvent(AudioTapeDeck::CLOCK_CONTINUE); break;
-      case 0xFC: deck_->ClockEvent(AudioTapeDeck::CLOCK_STOP); break;
+      case 0xF8: deck_->ClockEvent(AudioTapeDeck::CLOCK_TICK, micros()); break;
+      case 0xFA: deck_->ClockEvent(AudioTapeDeck::CLOCK_START, micros()); break;
+      case 0xFB: deck_->ClockEvent(AudioTapeDeck::CLOCK_CONTINUE, micros()); break;
+      case 0xFC: deck_->ClockEvent(AudioTapeDeck::CLOCK_STOP, micros()); break;
       default: break;
     }
   }
@@ -792,6 +832,13 @@ public:
   static AppTape *midi_app_;
   static void OnMidi(uint8_t type) { if (midi_app_) midi_app_->OnMidiRealtime(type); }
 
+  static int PpqnIndex(int ppqn) {
+    for (int i = 0; i < sa::kNumPulsePpqns; ++i)
+      if (sa::kPulsePpqns[i] >= ppqn) return i;
+    return sa::kNumPulsePpqns - 1;
+  }
+  static int PpqnAt(int i) { return sa::kPulsePpqns[constrain(i, 0, sa::kNumPulsePpqns - 1)]; }
+
   static const char *QuantizeName(int q) {
     static const char *const names[] = {"off", "beat", "bar", "2 bars", "4 bars"};
     return names[q];
@@ -799,7 +846,7 @@ public:
 
   void DrawSettings() const {
     static const char *const labels[SET_COUNT] = {
-      "Quantize", "Beats/bar", "Clock in", "MIDI start", "Monitor in",
+      "Quantize", "Beats/bar", "Clock in", "Pulse in", "Pulse PPQN", "MIDI start", "Monitor in",
       "Speed knob", "Motor", "Outs 5-8", "Loop length", "Trig timing",
       "Reset in", "Reset to", "Restart", "Reverse", "Mute CV"
     };
@@ -817,6 +864,11 @@ public:
         case SET_QUANTIZE: graphics.print(QuantizeName(quantize_)); break;
         case SET_BEATS: graphics.print(beats_); break;
         case SET_CLOCK_SRC: graphics.print(sa::MidiPortName(clock_src_)); break;
+        case SET_PULSE_IN:
+          if (pulse_in_) { graphics.print("CV"); graphics.print(pulse_in_); }
+          else graphics.print("off");
+          break;
+        case SET_PPQN: graphics.print(ppqn_); break;
         case SET_FOLLOW: graphics.print(follow_ ? "follow" : "ignore"); break;
         case SET_MONITOR: graphics.print(monitor_ ? "on" : "off"); break;
         case SET_SPEED_MODE: graphics.print(speed_modes[speed_mode_]); break;
@@ -857,6 +909,15 @@ public:
         break;
       case SET_CLOCK_SRC:
         clock_src_ = constrain(clock_src_ + delta, 0, (int)SRC_COUNT - 1);
+        break;
+      case SET_PULSE_IN:
+        pulse_in_ = constrain(pulse_in_ + delta, 0, kCvIns);
+        pulse_high_ = false;
+        Post(tape::CMD_PULSE, 0, pulse_in_ ? ppqn_ : 0);
+        break;
+      case SET_PPQN:
+        ppqn_ = PpqnAt(PpqnIndex(ppqn_) + delta);
+        if (pulse_in_) Post(tape::CMD_PULSE, 0, ppqn_);
         break;
       case SET_FOLLOW:
         follow_ = delta > 0;
@@ -1352,7 +1413,7 @@ FLASHMEM void AppTape::HandleEncoderEvent(const UI::Event &event) {
     return;
   }
   if (page_ == PAGE_CV) {
-    cv_scroll_ = constrain(cv_scroll_ + event.value, 0, kCvIns - 5);
+    cv_scroll_ = constrain(cv_scroll_ + event.value, 0, kCvIns + 1 - 5);
     return;
   }
   if (page_ == PAGE_FX) {
@@ -1364,6 +1425,12 @@ FLASHMEM void AppTape::HandleEncoderEvent(const UI::Event &event) {
       if (!cv_[FxRowDest(fx_row_)].src) amt_edit_ = false;
     } else if (fx_row_ == 0) {
       TurnSpeed(event.value);
+    } else if (fx_row_ == kFxLfoRate) {
+      lfo_rate_ = constrain(lfo_rate_ + event.value, 0, sa::kLfoRates - 1);
+      MarkDirty();
+    } else if (fx_row_ == kFxLfoShape) {
+      lfo_shape_ = constrain(lfo_shape_ + event.value, 0, (int)sa::LFO_SHAPES - 1);
+      MarkDirty();
     } else {
       const int f = fx_row_ - 1;
       fx_[f] = constrain(fx_[f] + event.value * 5, 0, 100);

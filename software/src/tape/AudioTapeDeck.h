@@ -2,9 +2,9 @@
 //
 // Threads:
 //  - loop()/UI posts commands through a single-producer queue (Post).
-//  - the core ISR flags trigger-input actions with an atomic bitmask (Trigger)
-//    and passes MIDI clock messages, time-stamped, through a second
-//    single-producer queue (ClockEvent).
+//  - trigger-input actions are flagged with an atomic bitmask (Trigger).
+//  - clock events, time-stamped, go through a second queue (ClockEvent), fed
+//    from the MIDI timer (MIDI) and from app Process (a pulse clock).
 //  - update() runs in the audio software interrupt and owns the engine.
 // The UI reads engine status directly; single fields are read atomically,
 // which is all the display needs.
@@ -50,15 +50,21 @@ public:
   }
 
   // MIDI realtime messages; MIDI timer only (single producer)
-  enum ClockMsg : uint8_t { CLOCK_TICK, CLOCK_START, CLOCK_CONTINUE, CLOCK_STOP };
-  void ClockEvent(ClockMsg msg) {
+  // CLOCK_PULSE: a pulse clock's pulse, from app Process
+  enum ClockMsg : uint8_t { CLOCK_TICK, CLOCK_START, CLOCK_CONTINUE, CLOCK_STOP, CLOCK_PULSE };
+  void ClockEvent(ClockMsg msg, uint32_t us) {
+    uint32_t primask;
+    __asm__ volatile("mrs %0, primask" : "=r"(primask));
+    __disable_irq();  // two producers: the MIDI timer can interrupt app Process
     const uint32_t head = ev_head_;
     const uint32_t next = (head + 1) % kEventQueueSize;
-    if (next == ev_tail_) return;  // full: drop
-    events_[head].msg = msg;
-    events_[head].us = micros();
-    __asm__ volatile("dmb" ::: "memory");
-    ev_head_ = next;
+    if (next != ev_tail_) {  // else full: drop
+      events_[head].msg = msg;
+      events_[head].us = us;
+      __asm__ volatile("dmb" ::: "memory");
+      ev_head_ = next;
+    }
+    if (!primask) __enable_irq();
   }
 
   // CV modulation from the core ISR, picked up at the next block
@@ -95,6 +101,7 @@ public:
         case CLOCK_START: engine_.OnClockStart(); break;
         case CLOCK_CONTINUE: engine_.OnClockContinue(); break;
         case CLOCK_STOP: engine_.OnClockStop(); break;
+        case CLOCK_PULSE: engine_.OnPulse(frame); break;
       }
       ev_tail_ = (ev_tail_ + 1) % kEventQueueSize;
     }

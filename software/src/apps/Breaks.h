@@ -64,9 +64,8 @@ public:
   volatile float cv_volts_[kCvIns + 1] = {};  // (the last: the LFO, as -5..+5 V)
 
   // ---- the LFO: a mod source synced to the loop
-  static constexpr int kLfoRates = 8;
-  static constexpr float kLfoBeats[kLfoRates] = {0.25f, 0.5f, 1, 2, 4, 8, 16, 32};
-  int lfo_rate_ = 4;       // index: 1 bar
+  static constexpr int kLfoRates = sa::kLfoRates;
+  int lfo_rate_ = sa::kLfoDefaultRate;
   int lfo_shape_ = breaks::LFO_SINE;
 
   // ---- gate inputs TR1-4: each has a job
@@ -91,8 +90,8 @@ public:
   static constexpr int kNumLengths = 10;
   static constexpr int kGrains[] = {8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
   static constexpr int kNumGrains = 10;
-  static constexpr int kPpqns[] = {1, 2, 4, 8, 24};
-  static constexpr int kNumPpqns = 5;
+  static constexpr const int *kPpqns = sa::kPulsePpqns;
+  static constexpr int kNumPpqns = sa::kNumPulsePpqns;
 
   int32_t p_[breaks::P_COUNT];
   int clock_port_ = PORT_ANY;
@@ -539,14 +538,8 @@ public:
     return -1;
   }
 
-  static const char *LfoRateName(int r) {
-    static const char *const n[kLfoRates] = {"1/16", "1/8", "1/4", "1/2", "1 bar", "2 bars", "4 bars", "8 bars"};
-    return n[constrain(r, 0, kLfoRates - 1)];
-  }
-  static const char *LfoShapeName(int s) {
-    static const char *const n[breaks::LFO_SHAPES] = {"sine", "triangle", "saw up", "saw down", "square", "random"};
-    return n[constrain(s, 0, (int)breaks::LFO_SHAPES - 1)];
-  }
+  static const char *LfoRateName(int r) { return sa::LfoRateName(r); }
+  static const char *LfoShapeName(int s) { return sa::LfoShapeName(s); }
 
   static const char *RepeatName(int d) {
     static const char *const n[] = {"1/8", "1/16", "1/32", "1/64"};
@@ -1003,8 +996,7 @@ public:
     }
     // the LFO, synced to the loop (it restarts with it), as -5..+5 V
     {
-      const double cyc = deck_->engine().beat() / kLfoBeats[lfo_rate_];
-      volts[kCvIns] = 5.0f * breaks::Lfo(lfo_shape_, cyc, (int64_t)floor(cyc));
+      volts[kCvIns] = sa::LfoVolts(lfo_shape_, lfo_rate_, deck_->engine().beat());
       cv_volts_[kCvIns] = volts[kCvIns];
     }
     // 5 V = the whole range (filter: -5 .. +5 V sweeps it)
@@ -1135,8 +1127,6 @@ public:
 
 constexpr int AppBreaks::kLengths[];
 constexpr int AppBreaks::kGrains[];
-constexpr int AppBreaks::kPpqns[];
-constexpr float AppBreaks::kLfoBeats[];
 
 AppBreaks *AppBreaks::midi_app_ = nullptr;
 

@@ -9,6 +9,10 @@
 
 namespace sa {
 
+// pulse clock choices (pulses a beat), the same in every app
+static constexpr int kPulsePpqns[] = {1, 2, 4, 8, 24};
+static constexpr int kNumPulsePpqns = 5;
+
 struct MidiClock {
   bool locked = false;       // tempo known
   bool start_pending = false;

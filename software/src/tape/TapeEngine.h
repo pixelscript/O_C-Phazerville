@@ -221,6 +221,7 @@ enum CommandType : uint8_t {
   CMD_QUANTIZE,     // arg: Quantize
   CMD_BEATS,        // arg: beats per bar
   CMD_FOLLOW,       // arg: 0/1 follow MIDI start/stop
+  CMD_PULSE,        // arg: pulses a beat from a pulse clock (OnPulse), 0 = follow MIDI clock
   CMD_UNDO,         // undo the last change, or redo it if already undone
   CMD_SPEED,        // arg: speed x 1000, negative = reverse
   CMD_MOTOR,        // arg: motor slew in speed units per second x 1000 (0 = instant)
@@ -365,6 +366,7 @@ public:
         restart_valid_ = false;
         break;
       case CMD_FOLLOW: follow_transport_ = c.arg != 0; break;
+      case CMD_PULSE: SetPulse(c.arg); break;
       case CMD_UNDO: Undo(); break;
       case CMD_SPEED: {
         float v = c.arg / 1000.0f;
@@ -438,6 +440,16 @@ public:
   // ---- MIDI clock, at block start. `frame` is the estimated frame (on the
   // now_ timeline) at which the message arrived; usually slightly in the past.
   void OnClockTick(double frame) {
+    if (!pulse_ppqn_) ClockTick(frame);  // (a pulse clock, when set, replaces MIDI's ticks)
+  }
+  // A pulse clock's pulse. The first after a pause is a downbeat (it has no Start).
+  void OnPulse(double frame) {
+    if (!pulse_ppqn_) return;
+    if (clock_.seen == 0) clock_.start_pending = true;
+    ClockTick(frame);
+  }
+
+  void ClockTick(double frame) {
     const double old_pos = (clock_.seen && clock_.period > 0) ? clock_.TickPos((int64_t)frame) : 0.0;
     const bool fresh = clock_.seen == 0;  // the first tick after a pause (or ever)
     const bool restart = clock_.OnTick(frame);
@@ -476,7 +488,7 @@ public:
         tr.fire_frame = (int64_t)llround(clock_.FrameOf(tr.fire_tick));
     }
     if (restart_bars_) {
-      const int32_t unit = 24 * beats_per_bar_ * restart_bars_;
+      const int32_t unit = clock_.tpb * beats_per_bar_ * restart_bars_;
       if (!restart_valid_) {
         restart_tick_ = ((int32_t)floor(clock_.TickPos(now_) / unit) + 1) * unit;
         restart_valid_ = true;
@@ -501,7 +513,8 @@ public:
     }
     // clock gone quiet for 2 s: free timing. Loops stay marked as synced, and
     // the next tick decides: a MIDI Start re-anchors them, anything else not
-    if (clock_.seen && (double)now_ - clock_.last_obs > 2.0 * sample_rate_) {
+    const double quiet = clock_.period * 3.0 > 2.0 * sample_rate_ ? clock_.period * 3.0 : 2.0 * sample_rate_;
+    if (clock_.seen && (double)now_ - clock_.last_obs > quiet) {
       clock_.Pause();
       restart_valid_ = false;
       for (int k = 0; k < kTracks; ++k)
@@ -527,7 +540,7 @@ public:
       // restart every N bars
       if (restart_bars_ && restart_valid_ && clock_.locked && now_ >= restart_frame_) {
         ResetLoops((uint32_t)(now_ - restart_frame_));
-        restart_tick_ += 24 * beats_per_bar_ * restart_bars_;
+        restart_tick_ += clock_.tpb * beats_per_bar_ * restart_bars_;
         restart_frame_ = (int64_t)llround(clock_.FrameOf(restart_tick_));
       }
 
@@ -597,6 +610,7 @@ public:
       ++now_;
     }
     input_peak_ = peak;
+    UpdateLfoBeat(n);
 
     // envelope followers for the CV outs: instant attack, ~300 ms release
     for (int k = 0; k < kTracks; ++k) {
@@ -629,6 +643,8 @@ public:
   uint32_t capacity() const { return tracks_[0].capacity; }
   const Clock &clock() const { return clock_; }
   bool clock_locked() const { return clock_.locked; }
+  bool pulse_clock() const { return pulse_ppqn_ != 0; }
+  double lfo_beat() const { return lfo_beat_; }      // beats, for the LFO
   Quantize quantize() const { return quantize_; }
   int beats_per_bar() const { return beats_per_bar_; }
   uint32_t grace_frames() const { return grace_frames_; }
@@ -653,8 +669,8 @@ public:
 
   int UnitTicks() const {
     switch (quantize_) {
-      case Q_BEAT: return 24;
-      case Q_BAR: return 24 * beats_per_bar_;
+      case Q_BEAT: return clock_.tpb;
+      case Q_BAR: return clock_.tpb * beats_per_bar_;
       case Q_2BARS: return 48 * beats_per_bar_;
       case Q_4BARS: return 96 * beats_per_bar_;
       default: return 0;
@@ -667,6 +683,10 @@ private:
   int64_t now_ = 0;
   bool running_ = true;
   int64_t start_at_ = 0;     // MIDI Start: play from here if no tick comes first
+  int pulse_ppqn_ = 0;       // pulse clock: pulses a beat (0: MIDI clock)
+  double lfo_beat_ = 0;      // for the LFO (UpdateLfoBeat)
+  double lfo_last_ph_ = 0;
+  int64_t lfo_bars_ = 0;
   bool monitor_ = true;
   bool follow_transport_ = true;
   Quantize quantize_ = Q_OFF;
@@ -1541,6 +1561,40 @@ private:
       p[0] = (int16_t)((p[0] * g) >> 15);
       p[1] = (int16_t)((p[1] * g) >> 15);
     }
+  }
+
+  // From MIDI clock (24 ticks a beat) to a pulse clock (ppqn pulses), or back:
+  // the tick grid changes, so synced loops run free until the next downbeat
+  void SetPulse(int ppqn) {
+    ppqn = ppqn < 0 ? 0 : (ppqn > 24 ? 24 : ppqn);
+    if (ppqn == pulse_ppqn_) return;
+    pulse_ppqn_ = ppqn;
+    clock_.Reset();
+    clock_.tpb = ppqn ? ppqn : 24;
+    restart_valid_ = false;
+    for (int k = 0; k < kTracks; ++k) {
+      tracks_[k].synced = false;
+      if (tracks_[k].armed && tracks_[k].arm_clock) tracks_[k].armed = false;
+    }
+  }
+
+  // The LFO's beat: the clock's, or without one a bar per master loop, or
+  // with no loops a free 120 bpm
+  void UpdateLfoBeat(int n) {
+    if (clock_.locked) {
+      lfo_beat_ = clock_.TickPos((double)now_) / clock_.tpb;
+      return;
+    }
+    const int32_t mp = master_length_ ? MasterPos() : -1;
+    if (mp < 0) {
+      lfo_beat_ += n * 2.0 / sample_rate_;
+      return;
+    }
+    const double ph = (double)mp / master_length_;
+    if (ph < lfo_last_ph_ - 0.5) ++lfo_bars_;       // wrapped forward
+    else if (ph > lfo_last_ph_ + 0.5) --lfo_bars_;  // backward
+    lfo_last_ph_ = ph;
+    lfo_beat_ = (lfo_bars_ + ph) * beats_per_bar_;
   }
 
   // the speed the motor glides toward (0 when stopped)

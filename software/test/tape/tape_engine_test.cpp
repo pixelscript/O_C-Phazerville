@@ -28,6 +28,7 @@ struct Rig {
 
   // MIDI clock simulation
   bool clocked = false;
+  bool pulses = false;           // a pulse clock (OnPulse) instead of MIDI ticks
   double tick_period = 0;        // frames per tick
   double next_tick = 0;          // frame of the next tick
   int jitter = 0;                // +/- frames of delivery jitter
@@ -44,6 +45,12 @@ struct Rig {
     next_tick = clock;
     jitter = jit;
     if (send_start) e.OnClockStart();
+  }
+  void StartPulses(double bpm, int ppqn) {
+    Do(CMD_PULSE, 0, ppqn);
+    clocked = pulses = true;
+    tick_period = 44100.0 * 60.0 / bpm / ppqn;
+    next_tick = clock;
   }
   int Jit() {
     if (!jitter) return 0;
@@ -74,7 +81,8 @@ struct Rig {
       const int m = (int)((n - i) < 128 ? (n - i) : 128);
       // deliver ticks that happened before the end of this block
       while (clocked && next_tick < clock + i + m) {
-        e.OnClockTick(next_tick + Jit());
+        if (pulses) e.OnPulse(next_tick + Jit());
+        else e.OnClockTick(next_tick + Jit());
         next_tick += tick_period;
       }
       e.Process(il.data() + i, ir.data() + i, outL.data() + i, outR.data() + i, m);
@@ -1101,6 +1109,78 @@ static void TestMidiStopStartKeepsSync() {
   CHECK(!r.e.track(0).synced);
 }
 
+
+static void TestPulseClock() {
+  // 4 pulses a beat at 120 bpm: locked, at the right tempo, and quantised
+  // recording lands on its beats as with MIDI clock
+  Rig r(200000);
+  r.Do(CMD_QUANTIZE, 0, Q_BEAT);
+  r.StartPulses(120.0, 4);
+  r.Run(44100);
+  CHECK(r.e.clock_locked() && r.e.pulse_clock());
+  CHECK(std::fabs(r.e.bpm() - 120.0f) < 0.5f);
+  r.Run(10000);
+  r.Do(CMD_ACTION, 0);
+  r.Run(20000);                        // beat 3 at frame 66150
+  CHECK_EQ(r.e.track(0).state, TRACK_RECORDING);
+  CHECK(std::llabs((long long)r.clock - r.e.track(0).pos - 66150) <= 8);
+  r.Run(30000);
+  r.Do(CMD_ACTION, 0);
+  r.Run(20000);
+  CHECK_EQ(r.e.track(0).state, TRACK_PLAYING);
+  CHECK(std::llabs((long long)r.e.track(0).length - 44100) <= 8);
+  CHECK(r.e.track(0).synced);
+  long long worst = 0;
+  for (int i = 0; i < 40; ++i) { r.Run(2205); worst = std::max(worst, std::llabs(SyncErr(r))); }
+  CHECK(worst <= 130);
+
+  // MIDI ticks are ignored while the pulse clock is followed
+  r.e.OnClockTick((double)r.clock);
+  r.e.OnClockTick((double)r.clock + 10);
+  r.Run(2205);
+  CHECK(std::fabs(r.e.bpm() - 120.0f) < 0.5f);
+
+  // the pulses stop for 3 s and come back: the first is a downbeat, the loop
+  // is at its top and still locked
+  r.clocked = false;
+  r.Run(3 * 44100);
+  CHECK(!r.e.clock_locked());
+  r.clocked = true;
+  r.next_tick = r.clock + 300;
+  r.Run(1024);
+  CHECK(r.e.track(0).synced);
+  CHECK(r.e.track(0).pos < 1024);
+  r.Run(22050);
+  CHECK(r.e.clock_locked());
+  worst = 0;
+  for (int i = 0; i < 20; ++i) { r.Run(2205); worst = std::max(worst, std::llabs(SyncErr(r))); }
+  CHECK(worst <= 130);
+
+  // back to MIDI clock: the grid changes, so the loop runs free
+  r.Do(CMD_PULSE, 0, 0);
+  r.Run(128);
+  CHECK(!r.e.pulse_clock() && !r.e.track(0).synced);
+}
+
+static void TestLfoBeat() {
+  // with a clock: the clock's beats
+  Rig r(200000);
+  r.StartClock(120.0, 0);
+  r.Run(44100 * 2);                    // 4 beats
+  CHECK(std::fabs(r.e.lfo_beat() - 4.0) < 0.1);
+  // without: a bar (4 beats) per master loop, counting on through the wraps
+  Rig f(200000);
+  f.Do(CMD_ACTION, 0); f.Run(44100, 2); f.Do(CMD_ACTION, 0);  // a 1 s loop
+  f.Run(128);
+  const double b0 = f.e.lfo_beat();
+  f.Run(44100 * 3);                    // 3 loops on
+  CHECK(std::fabs(f.e.lfo_beat() - b0 - 12.0) < 0.1);
+  // nothing at all: 120 bpm, free
+  Rig z;
+  z.Run(44100);
+  CHECK(std::fabs(z.e.lfo_beat() - 2.0) < 0.05);
+}
+
 int main() {
   TestFirstLoopSetsMaster();
   TestRoundDownKeepsPhase();
@@ -1161,6 +1241,8 @@ int main() {
   TestOverdubWhileReversedGoesWhereYouHearIt();
   TestCvMuteGate();
   TestMidiStopStartKeepsSync();
+  TestPulseClock();
+  TestLfoBeat();
   if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
   std::printf("tape engine: all tests passed\n");
   return 0;

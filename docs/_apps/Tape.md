@@ -98,7 +98,11 @@ goes round, and a nearly empty reel spins faster than a full one.
 By default Tape is immediate: the **triggers** act the instant they fire,
 and every loop is **its own length**, exactly as long as you recorded it.
 
-**With MIDI clock** (DIN, USB, or a USB host device: choose in Settings):
+**With a clock**: MIDI clock (DIN, USB, or a USB host device: Settings ›
+Clock in), or a **pulse clock** on a CV input (Settings › Pulse in, with
+Settings › Pulse PPQN pulses a beat). A pulse clock replaces MIDI clock's
+ticks; MIDI Start and Stop still drive the tape. Everything below works the
+same with either:
 
 - **Z** acts on the next **beat, bar, 2 bars or 4 bars** (Settings ›
   Quantize; *off* makes it immediate too). A blinking `*` means a track is
@@ -113,7 +117,8 @@ and every loop is **its own length**, exactly as long as you recorded it.
 - If the clock stops for 2 seconds, Tape carries on in free timing. Loops
   stay locked through the pause: when a MIDI Start brings the clock back they
   start on the downbeat, in time, at the tempo the clock had. If the clock
-  comes back without a Start, they carry on unlocked.
+  comes back without a Start, they carry on unlocked. A pulse clock has no
+  Start, so its first pulse after a pause counts as the downbeat.
 
 **Without clock** everything happens the moment you press. To have later
 loops fit the first one, set **Loop length** to *fit 1st*: loops are then
@@ -195,6 +200,8 @@ modifier off drops you straight back in time. Jumps are crossfaded.
 | **Fade** | Each overdub pass dulls the older layers a little. |
 | **Bits** | Bit crusher, down to 1-bit. The steps are spread across the loop's own level, so it never vanishes, and it's level-matched so it never gets louder than the loop. |
 | **Rate** | Sample-rate reduction: holds each sample for up to 16 samples. Sweeps smoothly. |
+| **LFO rate** | 1/16 … 8 bars, for the LFO (see CV). |
+| **LFO shape** | sine, triangle, saw up, saw down, square, random. |
 
 Stacked overdubs saturate softly instead of clipping.
 
@@ -232,6 +239,10 @@ Darkness  [==        ]          no CV (the box only shows when the cursor is on 
   to close it.
 - The little line next to the number shows the modulation coming in right
   now (after the amount): up for positive, down for negative.
+- After CV8 the input list has the **LFO** (**L** in the box). It's synced:
+  to the clock's beats, or without a clock a bar is one master loop (with no
+  loops yet it runs at 120 bpm), so a 1-bar LFO starts with the loop. It
+  swings -5 … +5 V; its rate and shape are the last rows of the FX page.
 - Each box picks its own input, so one CV can drive any number of values,
   each by its own amount.
 
@@ -262,6 +273,8 @@ The **CV** page is an overview: each input's voltage, and what it's driving
 | **Quantize** | off / beat / bar / 2 bars / 4 bars |
 | **Beats/bar** | 1-16 |
 | **Clock in** | any / DIN / USB device / USB host |
+| **Pulse in** | off, or CV1-8: follow a pulse clock (rising edges above 1 V) instead of MIDI clock |
+| **Pulse PPQN** | 1, 2, 4, 8 or 24 pulses a beat |
 | **MIDI start** | follow (Start/Stop drive the tape) or ignore |
 | **Monitor in** | Pass the input through to the output. Turn off if you mult the source to your mixer too. |
 | **Speed knob** | smooth / semitone / ratios |
