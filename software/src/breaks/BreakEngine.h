@@ -361,6 +361,7 @@ public:
       Restart();
     }
     UpdateTempo(n);
+    PrepareSequence();
     const double dbeat = bpm_ / (60.0 * sr_);
     const float vol = Clamp01((params_[P_VOLUME] + mods_.add[P_VOLUME]) * 0.001f);
     float lvl[kSlots];
@@ -538,6 +539,12 @@ private:
   uint32_t seed_ = 0x1234567u;
   uint32_t beat_count_ = 0, bar_count_ = 0;
   int64_t beat_abs_ = -1;
+  double clock_lo_ = 1, clock_hi_ = 0;  // Clock_: [lo, hi) is beat_abs_'s beat (empty: unknown)
+  // Sequence's per-block values (PrepareSequence): they only change between
+  // blocks (commands, the tempo) or when a slot switch lands (SwitchNow)
+  struct SeqConst { double len, inv_len, fpb, flen, speed; };
+  SeqConst seq_[kSlots];
+  double seq_step_ = 1, seq_inv_step_ = 1, seq_cyc_ = 0, seq_inv_cyc_ = 0, clock_lead_ = 0;
   // beat repeat, held
   bool rep_hold_ = false;
   bool repeat_hold_ui_ = false, repeat_hold_gate_ = false;
@@ -659,6 +666,8 @@ private:
     if (clk && clk->locked) clock_origin_ = at_beat >= 0 ? at_beat : clk->BeatPos((double)now_);
     beat_ = 0;
     beat_abs_ = -1;
+    clock_lo_ = 1;
+    clock_hi_ = 0;
     ReplanAll();
   }
 
@@ -668,6 +677,29 @@ private:
       layers_[slot_].Replan();
     }
     pending_slot_ = -1;
+    PrepareSequence();  // the cycle can follow the slot
+  }
+
+  // Once a block (and after a slot switch): the slice and cycle lengths, and
+  // each slot's loop length, frames per beat and grid speed. Sequence runs
+  // every frame for every slot, so it uses these instead of working them out
+  // (the Teensy's double divides and 64-bit conversions are slow).
+  void PrepareSequence() {
+    seq_step_ = SliceBeats();
+    seq_inv_step_ = 1.0 / seq_step_;
+    seq_cyc_ = Cycle();
+    seq_inv_cyc_ = seq_cyc_ > 0 ? 1.0 / seq_cyc_ : 0;
+    clock_lead_ = kPunchFade * bpm_ / (60.0 * sr_);
+    for (int k = 0; k < kSlots; ++k) {
+      const Slot &s = slots_[k];
+      SeqConst &q = seq_[k];
+      q.len = Layered() ? (seq_cyc_ > 0 && seq_cyc_ < s.beats ? seq_cyc_ : s.beats) : seq_cyc_;
+      if (q.len < seq_step_) q.len = seq_step_;
+      q.inv_len = 1.0 / q.len;
+      q.fpb = s.beats > 0 ? s.fpb() : 0;  // (an empty slot isn't sequenced)
+      q.flen = s.frames;
+      q.speed = (bpm_ / (60.0 * sr_)) * q.fpb;
+    }
   }
 
   void ApplyToggles() {
@@ -699,8 +731,11 @@ private:
   // Once a frame, before the layers: beats, bars, and what waits for them
   // (slot switches, mutes), a punch lead early as in Sequence
   void Clock_() {
-    const double b = beat_ + kPunchFade * bpm_ / (60.0 * sr_);
-    const int64_t ba = (int64_t)floor(b + 1e-9);
+    const double bb = beat_ + clock_lead_ + 1e-9;
+    if (bb >= clock_lo_ && bb < clock_hi_) return;  // still beat_abs_'s beat
+    const int64_t ba = (int64_t)floor(bb);
+    clock_lo_ = (double)ba;
+    clock_hi_ = (double)ba + 1.0;
     if (ba == beat_abs_) return;
     const int bpb = params_[P_BEATS_PER_BAR] > 0 ? params_[P_BEATS_PER_BAR] : 4;
     const bool bar = ba % bpb == 0;
@@ -718,20 +753,21 @@ private:
   void Sequence(int k, double ahead) {
     Layer &ly = layers_[k];
     const Slot &s = slots_[k];
-    const double step = SliceBeats();
+    const SeqConst &q = seq_[k];
+    const double step = seq_step_;
     const double b = beat_ + ahead;
 
-    // its loop: its own length, inside the cycle (switch mode: the cycle)
-    const double cyc = Cycle();
-    double len = Layered() ? (cyc > 0 && cyc < s.beats ? cyc : s.beats) : cyc;
-    if (len < step) len = step;
-    const int64_t ci = cyc > 0 ? (int64_t)floor(b / cyc + 1e-9) : 0;
+    // its loop: its own length, inside the cycle (switch mode: the cycle).
+    // (32-bit counts: the Teensy converts those in hardware)
+    const double cyc = seq_cyc_;
+    const double len = q.len;
+    const int32_t ci = cyc > 0 ? (int32_t)floor(b * seq_inv_cyc_ + 1e-9) : 0;
     const double bc = b - ci * cyc;                 // beats into the cycle
-    const int64_t lap = (int64_t)floor(bc / len + 1e-9);
+    const int32_t lap = (int32_t)floor(bc * q.inv_len + 1e-9);
     const double bl = bc - lap * len;               // beats into its loop
-    const int64_t key = ci * 4096 + lap;
-    const int i = (int)floor(bl / step + 1e-9);
-    const int64_t g = (int64_t)floor(b / step + 1e-9);  // the shared slice grid
+    const int64_t key = (int64_t)ci * 4096 + lap;
+    const int i = (int)floor(bl * seq_inv_step_ + 1e-9);
+    const int64_t g = (int32_t)floor(b * seq_inv_step_ + 1e-9);  // the shared slice grid
     bool jump = ly.punch;
     ly.punch = false;
 
@@ -806,11 +842,14 @@ private:
       left = step - o;
     }
 
-    const double fpb = s.fpb();
-    const double flen = s.frames;
-    double target = fmod(pos_beats * fpb, flen);
-    if (target < 0) target += flen;
-    const float speed = (float)((bpm_ / (60.0 * sr_)) * fpb) * dir;
+    const double fpb = q.fpb;
+    const double flen = q.flen;
+    double target = pos_beats * fpb;
+    if (target < 0 || target >= flen) {  // (rarely: fmod is slow)
+      target = fmod(target, flen);
+      if (target < 0) target += flen;
+    }
+    const float speed = (float)q.speed * dir;
     ly.grid_speed = speed;
 
     // continuous unless the position jumped (wrap-aware)

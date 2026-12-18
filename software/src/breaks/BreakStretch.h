@@ -338,7 +338,8 @@ private:
     // stereo read at a fractional, unwrapped position (Catmull-Rom, as PcmRing)
     void ReadPcm(double pos, float &l, float &r) const {
       const double f = src.frames;
-      double p = pos - floor(pos / f) * f;
+      double p = pos;
+      if (p < 0 || p >= f) p = pos - floor(pos / f) * f;  // (a divide only when it wraps)
       int32_t i = (int32_t)p;
       const float fr = (float)(p - i);
       const int32_t n = (int32_t)src.frames;
@@ -380,7 +381,9 @@ private:
   void Read(Voice &v, bool live, float &l, float &r) {
     if (!v.src.valid()) { l = r = 0; return; }
     v.ideal.pos = v.grid_target;
-    v.Step(v.ideal);
+    // only the live voice tracks keyframes (to plan splices): an outgoing one
+    // just fades, and Punch re-seats a voice before it's live again
+    if (live) v.Step(v.ideal);
 
     if (repitch_) {
       // varispeed: the head is the grid
@@ -390,11 +393,13 @@ private:
       return;
     }
 
-    v.Step(v.actual);
-    if (v.splicing) v.Step(v.temp);
+    if (live) {
+      v.Step(v.actual);
+      if (v.splicing) v.Step(v.temp);
+    }
 
     // the leash: a splice back onto the grid once the head has drifted
-    if (!v.splicing) {
+    if (!v.splicing && live) {
       const int64_t dk = v.actual.k - v.ideal.k;
       const int64_t lead = dk < 0 ? -dk : dk;
       const double du = v.actual.pos - v.ideal.pos;
