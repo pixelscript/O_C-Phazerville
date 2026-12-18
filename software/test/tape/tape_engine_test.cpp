@@ -1047,6 +1047,60 @@ static void TestCvMuteGate() {
   CHECK_EQ(r.outL[400], 0);
 }
 
+
+// how far track 0 is from where the clock says it should be (frames)
+static long long SyncErr(Rig &r) {
+  const double p = r.e.clock().TickPos(r.e.now());
+  const long long len = r.e.track(0).length;
+  long long expected = llround((p - r.e.track(0).start_tick) * r.e.clock().period) % len;
+  if (expected < 0) expected += len;
+  long long err = (long long)r.e.track(0).pos - expected;
+  if (err > len / 2) err -= len;
+  if (err < -len / 2) err += len;
+  return err;
+}
+
+static void TestMidiStopStartKeepsSync() {
+  // the sequencer stops (and its clock with it) for 3 s, then starts again;
+  // with the motor's spin-up on. Loops come back on the downbeat, synced
+  Rig r(200000);
+  r.Do(CMD_MOTOR, 0, 400);
+  r.Do(CMD_QUANTIZE, 0, Q_BEAT);
+  r.StartClock(120.0, 0);
+  r.Run(44100);
+  r.Do(CMD_ACTION, 0); r.Run(30000, 2); r.Do(CMD_ACTION, 0); r.Run(20000);
+  CHECK_EQ(r.e.track(0).state, TRACK_PLAYING);
+  r.Run(44100);
+  r.e.OnClockStop();
+  r.clocked = false;
+  r.Run(3 * 44100);
+  CHECK(!r.e.running());
+  r.e.OnClockStart();
+  r.clocked = true;
+  r.next_tick = r.clock + 700;          // the downbeat, a moment after Start
+  r.Run(512);
+  CHECK(!r.e.running());                // not before the downbeat
+  r.Run(512);
+  CHECK(r.e.running());
+  CHECK(r.e.track(0).synced);
+  CHECK(r.e.track(0).pos < 600);        // back at the top
+  // locked again within a few ticks, at the old tempo, and in phase from then on
+  r.Run(4096);
+  CHECK(r.e.clock_locked());
+  CHECK(std::fabs(r.e.clock().Bpm(44100) - 120.0f) < 0.5f);
+  long long worst = 0;
+  for (int i = 0; i < 40; ++i) { r.Run(2205); worst = std::max(worst, std::llabs(SyncErr(r))); }
+  CHECK(worst <= 130);
+
+  // back without a Start (the clock just resumes): the old grid is gone
+  r.clocked = false;
+  r.Run(3 * 44100);
+  r.clocked = true;
+  r.next_tick = r.clock;
+  r.Run(4096);
+  CHECK(!r.e.track(0).synced);
+}
+
 int main() {
   TestFirstLoopSetsMaster();
   TestRoundDownKeepsPhase();
@@ -1106,6 +1160,7 @@ int main() {
   TestSyncedLoopStaysLockedWhileReversed();
   TestOverdubWhileReversedGoesWhereYouHearIt();
   TestCvMuteGate();
+  TestMidiStopStartKeepsSync();
   if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
   std::printf("tape engine: all tests passed\n");
   return 0;

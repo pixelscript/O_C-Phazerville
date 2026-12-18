@@ -680,6 +680,137 @@ static void TestFloatOutput() {
   CHECK(peak < 1.0);          // under the codec's clip
 }
 
+
+static int Peak(const std::vector<int16_t> &v, size_t from, size_t to) {
+  int pk = 0;
+  for (size_t i = from; i < to && i < v.size(); ++i) pk = std::max(pk, std::abs((int)v[i]));
+  return pk;
+}
+
+static void TestWaitStart() {
+  // at power-on the session is loaded but waits; each kind of start plays it
+  for (int kind = 0; kind < 5; ++kind) {
+    EngineRig rig({Clicks(120, 4)});
+    rig.e.Apply({CMD_WAIT_START, 0, 0});
+    rig.Run(20000);
+    CHECK(!rig.e.running() && rig.e.waiting());
+    CHECK(Peak(rig.L, 0, rig.L.size()) == 0);
+    MidiFeed m(100);
+    m.next = rig.e.now();
+    double pulse = rig.e.now();
+    switch (kind) {
+      case 0: rig.e.OnLoopTrigger(rig.e.now()); break;
+      case 1: rig.e.Apply({CMD_TRANSPORT, 0, 1}); break;  // Z
+      case 2: rig.e.OnMidiStart(); break;
+      case 3: break;  // MIDI clock alone
+      case 4: break;  // pulse clock alone
+    }
+    rig.Run(24000, [&](uint32_t now) {
+      if (kind == 2 || kind == 3) m.Feed(rig.e, now);
+      if (kind == 4) while (pulse < now + 128) { rig.e.OnClockPulse(pulse); pulse += 6000; }
+    });
+    CHECK(rig.e.running() && !rig.e.waiting());
+    CHECK(Peak(rig.L, 20000, rig.L.size()) > 2000);
+  }
+  // a MIDI Start with no clock after it still starts, a moment later
+  EngineRig r2({Clicks(120, 4)});
+  r2.e.Apply({CMD_WAIT_START, 0, 0});
+  r2.e.OnMidiStart();
+  r2.Run(2048);
+  CHECK(!r2.e.running());
+  r2.Run(6000);
+  CHECK(r2.e.running());
+}
+
+// the beat clicks land on the beats of a grid that starts at `origin`
+static bool OnBeats(const std::vector<int16_t> &v, size_t from, size_t to, double origin, double beat) {
+  auto on = Onsets(std::vector<int16_t>(v.begin() + from, v.begin() + to));
+  int n = 0, good = 0;
+  for (uint32_t o : on) {
+    const double ph = std::fmod((double)(o + from) - origin + 100 * beat, beat);
+    const double d = ph > beat / 2 ? ph - beat : ph;
+    ++n;
+    good += std::fabs(d) < 100;
+  }
+  if (n < 2 || good != n) std::printf("  onsets %d, on the beat %d\n", n, good);
+  return n >= 2 && good == n;
+}
+
+static void TestMidiStopStart() {
+  // a sequencer that stops its clock while stopped (most do): Stop, a pause,
+  // Start. The tempo holds through the pause and the loop is on the new
+  // downbeat at once (it used to learn the pause as a tick and jump)
+  EngineRig rig({Clicks(120, 4)});
+  rig.e.Apply({CMD_WAIT_START, 0, 0});
+  MidiFeed m(100);
+  rig.e.OnMidiStart();
+  rig.Run(48000 * 4, [&](uint32_t now) { m.Feed(rig.e, now); });
+  CHECK(rig.e.tempo_source() == TEMPO_MIDI);
+  rig.e.OnMidiStop();
+  rig.Run(48000 * 3);  // no clock
+  CHECK(!rig.e.running());
+  const size_t from = rig.L.size();
+  m.next = rig.e.now() + 1000.5;  // the downbeat, a little after Start
+  rig.e.OnMidiStart();
+  rig.Run(48000 * 2, [&](uint32_t now) { m.Feed(rig.e, now); });
+  CHECK(rig.e.tempo_source() == TEMPO_MIDI);
+  CHECK_NEAR(rig.e.bpm(), 100.0, 0.5);
+  CHECK(OnBeats(rig.L, from, rig.L.size(), (double)from + 1000.5, 28800));
+  // nothing plays before the downbeat
+  CHECK(Peak(rig.L, from, from + 800) == 0);
+
+  // a pause shorter than the clock's timeout behaves the same
+  EngineRig r2({Clicks(120, 4)});
+  MidiFeed m2(100);
+  r2.e.OnMidiStart();
+  r2.Run(48000 * 4, [&](uint32_t now) { m2.Feed(r2.e, now); });
+  r2.e.OnMidiStop();
+  r2.Run(20000);
+  const size_t f2 = r2.L.size();
+  m2.next = r2.e.now() + 500.25;
+  r2.e.OnMidiStart();
+  r2.Run(48000 * 2, [&](uint32_t now) { m2.Feed(r2.e, now); });
+  CHECK_NEAR(r2.e.bpm(), 100.0, 0.5);
+  CHECK(OnBeats(r2.L, f2, r2.L.size(), (double)f2 + 500.25, 28800));
+}
+
+static void TestTriggerHoldsThroughStop() {
+  // with a clock: triggers a beat apart set a 1-beat loop
+  EngineRig rig({Clicks(120, 4)});
+  MidiFeed m(100);
+  rig.e.OnMidiStart();
+  auto run_trigs = [&](int n, uint32_t every) {
+    for (int i = 0; i < n; ++i) {
+      rig.e.OnLoopTrigger(rig.e.now());
+      rig.Run(every - every % 128, [&](uint32_t now) { m.Feed(rig.e, now); });
+    }
+  };
+  rig.Run(48000 * 2, [&](uint32_t now) { m.Feed(rig.e, now); });
+  run_trigs(3, 28800);
+  CHECK_NEAR(rig.e.loop_length(), 1.0, 1e-9);
+  // Stop, 5 s, Start: the first trigger only marks the top, the length stands
+  rig.e.OnMidiStop();
+  rig.Run(48000 * 5, [&](uint32_t now) { m.Feed(rig.e, now); });
+  rig.e.OnMidiStart();
+  run_trigs(1, 57600);
+  CHECK_NEAR(rig.e.loop_length(), 1.0, 1e-9);
+  // the next full measure (2 beats) does change it
+  run_trigs(1, 28800);
+  CHECK_NEAR(rig.e.loop_length(), 2.0, 1e-9);
+
+  // no clock: the trigger gap is the tempo, and holds through Z stop / play
+  EngineRig r2({Clicks(120, 4)});
+  r2.Run(48000 * 4, [&](uint32_t now) { if (now % 48000 < 128) r2.e.OnLoopTrigger(now); });
+  CHECK_NEAR(r2.e.bpm(), 240.0, 1.0);
+  r2.e.Apply({CMD_TRANSPORT, 0, 0});
+  r2.Run(48000 * 2);
+  r2.e.Apply({CMD_TRANSPORT, 0, 1});
+  r2.e.OnLoopTrigger(r2.e.now());
+  r2.Run(24000);
+  CHECK(r2.e.tempo_source() == TEMPO_TRIG);
+  CHECK_NEAR(r2.e.bpm(), 240.0, 1.0);
+}
+
 int main() {
   TestKeyframes();
   TestKeyframeCount();
@@ -703,6 +834,9 @@ int main() {
   TestRepeatSizeMod();
   TestLfoShapes();
   TestFloatOutput();
+  TestWaitStart();
+  TestMidiStopStart();
+  TestTriggerHoldsThroughStop();
   if (failures) std::printf("%d FAILED\n", failures);
   else std::printf("all passed\n");
   return failures ? 1 : 0;

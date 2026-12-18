@@ -35,6 +35,7 @@
 #include "../AudioIO.h"
 #include "../breaks/AudioBreakDeck.h"
 #include "../breaks/BreakFiles.h"
+#include "../breaks/BreakProjects.h"
 #include "../HSMIDI.h"
 
 extern "C" uint8_t external_psram_size;
@@ -48,7 +49,7 @@ public:
   static constexpr int kCvIns = 8;
   static constexpr int32_t kVolt = 1536;  // pitch units per volt
 
-  enum Page : uint8_t { PAGE_MAIN, PAGE_FX, PAGE_CV, PAGE_SD, PAGE_SETTINGS, PAGE_SYSTEM, PAGE_COUNT };
+  enum Page : uint8_t { PAGE_MAIN, PAGE_FX, PAGE_CV, PAGE_SD, PAGE_PROJECTS, PAGE_SETTINGS, PAGE_SYSTEM, PAGE_COUNT };
 
   // ---- CV: every modulatable value has its own box (a source and an amount)
   enum CvDest : uint8_t {
@@ -122,11 +123,24 @@ public:
   // ---- UI state
   Page page_ = PAGE_MAIN;
   Page last_menu_ = PAGE_FX;
+  Page prev_page_ = PAGE_MAIN;
   int target_ = 0;       // the slot the SD page loads into
   int fx_row_ = 0, fx_col_ = 0, fx_scroll_ = 0;
   bool amt_edit_ = false;
   int cv_scroll_ = 0;
   int sd_cursor_ = 0, sd_scroll_ = 0;
+  // projects page
+  breaks::BreakProjects projects_;
+  int prj_cursor_ = 0;
+  char project_[breaks::BreakProjects::kNameMax + 1] = "";  // the one loaded or saved last
+  bool naming_ = false;          // the name editor is open
+  char name_[breaks::BreakProjects::kEditLen + 1];
+  int name_pos_ = 0;
+  uint32_t confirm_until_ = 0;   // second press within this (load, save over)
+  int confirm_row_ = -1;
+  bool confirm_save_ = false;
+  int restore_on_ = -1;          // layer mode: slots to switch on once the loads are done
+  const char *prj_msg_ = nullptr;
   int set_cursor_ = 0, set_scroll_ = 0;
   int boot_cursor_ = 3;
   bool z_combo_ = false;
@@ -211,9 +225,14 @@ public:
     settings_dirty_ = false;
     if (!SDcard_Ready || files_.busy()) return;
     if (!SD.exists(breaks::kRoot)) SD.mkdir(breaks::kRoot);
-    SD.remove(kSettingsPath);
-    File f = SD.open(kSettingsPath, FILE_WRITE);
-    if (!f) return;
+    WriteSession(kSettingsPath);
+  }
+
+  // A session (settings file or project): every setting and the slots' samples
+  bool WriteSession(const char *path) {
+    SD.remove(path);
+    File f = SD.open(path, FILE_WRITE);
+    if (!f) return false;
     f.print("version 1\n");
     for (int p = 0; p < breaks::P_COUNT; ++p) f.printf("p %d %ld\n", p, (long)p_[p]);
     f.printf("port %d\nnormalise %d\nmono %d\ntrim %d\n", clock_port_, normalise_ ? 1 : 0, mono_ ? 1 : 0,
@@ -224,16 +243,22 @@ public:
     for (int d = 0; d < CVD_COUNT; ++d) f.printf(" %d %d", cv_[d].src, cv_[d].amt);
     f.print("\n");
     for (int s = 0; s < kSlots; ++s) {
-      const char *path = files_.file(s).path[0] ? files_.file(s).path : saved_paths_[s];
-      if (path[0]) f.printf("slot %d %s\n", s, path);
+      const char *sp = files_.file(s).path[0] ? files_.file(s).path : saved_paths_[s];
+      if (sp[0]) f.printf("slot %d %s\n", s, sp);
     }
+    f.printf("on %d\n", deck_ ? (int)deck_->engine().on_mask() : 1);
+    if (project_[0]) f.printf("project %s\n", project_);
     f.close();
+    return true;
   }
 
   void LoadSettings() {
-    if (!SDcard_Ready) return;
-    File f = SD.open(kSettingsPath, FILE_READ);
-    if (!f) return;
+    if (SDcard_Ready) ReadSession(kSettingsPath);
+  }
+
+  bool ReadSession(const char *path) {
+    File f = SD.open(path, FILE_READ);
+    if (!f) return false;
     char line[160];
     while (f.available()) {
       size_t n = f.readBytesUntil('\n', line, sizeof(line) - 1);
@@ -267,6 +292,10 @@ public:
         }
       } else if (sscanf(line, "slot %d %n", &a, &b) == 1 && a >= 0 && a < kSlots) {
         snprintf(saved_paths_[a], sizeof(saved_paths_[a]), "%s", line + b);
+      } else if (sscanf(line, "on %d", &a) == 1) {
+        restore_on_ = a & 0xF;
+      } else if (!strncmp(line, "project ", 8)) {
+        snprintf(project_, sizeof(project_), "%s", line + 8);
       }
     }
     f.close();
@@ -291,6 +320,176 @@ public:
     p_[P_PPQN] = constrain(p_[P_PPQN], 1, 24);
     for (int p = P_LEVEL_A; p <= P_LEVEL_Y; ++p) p_[p] = constrain(p_[p], 0, 1000);
     p_[P_LAYER] = constrain(p_[P_LAYER], 0, 1);
+    return true;
+  }
+
+  // ---- projects page
+  int PrjRows() const { return 1 + projects_.count(); }
+
+  void OpenProjects() {
+    projects_.Scan();
+    prj_cursor_ = constrain(prj_cursor_, 0, PrjRows() - 1);
+    const int i = project_[0] ? projects_.Find(project_) : -1;
+    if (i >= 0 && prj_cursor_ == 0) prj_cursor_ = i + 1;
+  }
+
+  void DrawProjectsPage() const {
+    if (!files_.card()) {
+      graphics.setPrintPos(2, 25);
+      graphics.print("No SD card");
+      return;
+    }
+    if (naming_) {
+      // the name, the letter being changed underlined
+      graphics.setPrintPos(2, 14);
+      graphics.print("Name:");
+      for (int i = 0; i < breaks::BreakProjects::kEditLen; ++i) {
+        const int x = 2 + i * 10, y = 30;
+        graphics.setPrintPos(x + 2, y);
+        graphics.print(name_[i] == ' ' ? '.' : name_[i]);
+        if (i == name_pos_) graphics.invertRect(x, y - 2, 10, 11);
+      }
+      graphics.setPrintPos(2, 55);
+      graphics.print("Z: save  L: cancel");
+      return;
+    }
+    if (files_.state() != breaks::BreakFiles::IDLE) {
+      graphics.setPrintPos(2, 20);
+      graphics.print("Loading into ");
+      graphics.print((char)"ABXY"[files_.loading_slot()]);
+      graphics.drawFrame(2, 32, 124, 8);
+      graphics.drawRect(4, 34, files_.progress() * 120 / 100, 4);
+      return;
+    }
+    const int rows = PrjRows();
+    const int first = constrain(prj_cursor_ - 2, 0, rows > 4 ? rows - 4 : 0);
+    for (int r = 0; r < 4 && first + r < rows; ++r) {
+      const int row = first + r;
+      const int y = 13 + r * 10;
+      graphics.setPrintPos(2, y);
+      if (row == 0) {
+        graphics.print("+ Save new project");
+      } else {
+        const char *n = projects_.name(row - 1);
+        graphics.print(!strcasecmp(n, project_) ? "*" : " ");
+        graphics.print(n);
+      }
+      if (row == prj_cursor_) graphics.invertRect(0, y - 1, 128, 9);
+    }
+    graphics.setPrintPos(2, 55);
+    if (millis() < confirm_until_) graphics.print(confirm_save_ ? "Hold Z again: save" : "Z again: load");
+    else if (prj_msg_) graphics.print(prj_msg_);
+    else graphics.print(prj_cursor_ ? "Z load  hold: save over" : "Z: name and save");
+  }
+
+  void ProjectAction(bool hold) {
+    if (!files_.card() || files_.busy()) return;
+    prj_msg_ = nullptr;
+    if (prj_cursor_ == 0) {
+      if (hold) return;
+      projects_.FreshName(name_, sizeof(name_));
+      for (size_t i = strlen(name_); i < sizeof(name_) - 1; ++i) name_[i] = ' ';
+      name_[sizeof(name_) - 1] = 0;
+      name_pos_ = 0;
+      naming_ = true;
+      return;
+    }
+    const int row = prj_cursor_;
+    if (millis() < confirm_until_ && confirm_row_ == row && confirm_save_ == hold) {
+      confirm_until_ = 0;
+      if (hold) SaveProject(projects_.name(row - 1));
+      else LoadProject(projects_.name(row - 1));
+    } else {
+      confirm_row_ = row;
+      confirm_save_ = hold;
+      confirm_until_ = millis() + 3000;
+    }
+  }
+
+  void SaveProject(const char *name_in) {
+    char name[breaks::BreakProjects::kNameMax + 1];
+    snprintf(name, sizeof(name), "%s", name_in);
+    breaks::BreakProjects::Tidy(name);
+    char path[64];
+    breaks::BreakProjects::PathOf(name, path, sizeof(path));
+    if (!breaks::BreakProjects::MakeDir()) {
+      prj_msg_ = "Can't make folder";
+      return;
+    }
+    char was[sizeof(project_)];
+    snprintf(was, sizeof(was), "%s", project_);
+    snprintf(project_, sizeof(project_), "%s", name);  // (written into the file)
+    if (!WriteSession(path)) {
+      snprintf(project_, sizeof(project_), "%s", was);
+      prj_msg_ = "Write failed";
+      return;
+    }
+    MarkDirty();  // the settings file remembers the project too
+    projects_.Scan();
+    const int i = projects_.Find(name);
+    prj_cursor_ = i >= 0 ? i + 1 : 0;
+    snprintf(toast_buf_, sizeof(toast_buf_), "SAVED");
+    Toast(toast_buf_);
+  }
+
+  void LoadProject(const char *name) {
+    char path[64];
+    breaks::BreakProjects::PathOf(name, path, sizeof(path));
+    char old[kSlots][sizeof(saved_paths_[0])];
+    for (int s = 0; s < kSlots; ++s)
+      snprintf(old[s], sizeof(old[s]), "%s", files_.file(s).path[0] ? files_.file(s).path : saved_paths_[s]);
+    ResetParams();
+    for (int s = 0; s < kSlots; ++s) saved_paths_[s][0] = 0;
+    restore_on_ = -1;
+    if (!ReadSession(path)) {
+      prj_msg_ = "Can't read it";
+      return;
+    }
+    snprintf(project_, sizeof(project_), "%s", name);
+    // settings now; samples that changed reload (the same ones keep playing)
+    for (int p = 0; p < breaks::P_COUNT; ++p) Post(breaks::CMD_PARAM, p, p_[p]);
+    files_.normalise_ = normalise_;
+    files_.mono_ = mono_;
+    PushTrim();
+    for (int s = 0; s < kSlots; ++s) {
+      if (!saved_paths_[s][0]) {
+        if (old[s][0]) files_.Clear(s);
+      } else if (strcmp(saved_paths_[s], old[s])) {
+        files_.Load(saved_paths_[s], s);
+      }
+    }
+    if (restore_on_ < 0) restore_on_ = 0xF;
+    MarkDirty();
+    Toast("LOADED");
+  }
+
+  void NameKey(bool left, int delta) {
+    if (left) {
+      name_pos_ = constrain(name_pos_ + delta, 0, breaks::BreakProjects::kEditLen - 1);
+    } else {
+      const int n = breaks::BreakProjects::CharCount();
+      int c = breaks::BreakProjects::CharIndex(name_[name_pos_]) + delta;
+      c = ((c % n) + n) % n;
+      name_[name_pos_] = breaks::BreakProjects::kChars[c];
+    }
+  }
+
+  void FinishName(bool save) {
+    naming_ = false;
+    if (!save) return;
+    char n[sizeof(name_)];
+    snprintf(n, sizeof(n), "%s", name_);
+    breaks::BreakProjects::Tidy(n);
+    if (projects_.Find(n) >= 0) {
+      // taken: confirm before saving over it
+      prj_cursor_ = projects_.Find(n) + 1;
+      confirm_row_ = prj_cursor_;
+      confirm_save_ = true;
+      confirm_until_ = millis() + 3000;
+      prj_msg_ = nullptr;
+      return;
+    }
+    SaveProject(n);
   }
 
   // ---- drawing helpers (as in Tape: label | value | CV box)
@@ -744,7 +943,7 @@ public:
     }
     char sd_tab[6] = "SD>A";
     sd_tab[3] = "ABXY"[target_];
-    const char *const tabs[PAGE_COUNT] = {"", "FX", "CV", sd_tab, "SET", "SYS"};
+    const char *const tabs[PAGE_COUNT] = {"", "FX", "CV", sd_tab, "PRJ", "SET", "SYS"};
     int x = 1;
     for (int p = PAGE_FX; p < PAGE_COUNT; ++p) {
       const int w = (int)strlen(tabs[p]) * 6;
@@ -788,7 +987,7 @@ public:
     graphics.print(SourceGlyph(e.tempo_source()));
     graphics.setPrintPos(92, 1);
     if (!e.running()) {
-      graphics.print("STOP");
+      graphics.print(e.waiting() ? "WAIT" : "STOP");
     } else {
       const int bpb = p_[breaks::P_BEATS_PER_BAR];
       const int beat = (int)floor(e.beat());
@@ -1029,6 +1228,7 @@ public:
   void OnMenuButton(int b, const UI::Event &event) {
     if (event.type != UI::EVENT_BUTTON_PRESS) return;
     amt_edit_ = false;
+    naming_ = false;
     constexpr int kMenuPages = PAGE_COUNT - 1;
     if (b < 2) {
       const int p = (page_ - 1 + (b ? 1 : kMenuPages - 1)) % kMenuPages;
@@ -1082,7 +1282,8 @@ FLASHMEM void AppBreaks::Init() {
     midi_timer_.begin(MidiTimerISR, kMidiPollUs);
     midi_timer_.priority(kMidiPollPrio);
     files_.Init(deck_, slots_, kSampleRate, PsramPool());
-    // the samples the slots had last time
+    // the samples the slots had last time, ready but not playing
+    Post(breaks::CMD_WAIT_START, 0, 0);
     for (int s = 0; s < kSlots; ++s)
       if (saved_paths_[s][0]) files_.Load(saved_paths_[s], s);
   }
@@ -1099,9 +1300,16 @@ void AppBreaks::Loop() {
     l_held_ = false;
     Post(breaks::CMD_REPEAT_HOLD, 0, 0);
   }
+  if (page_ == PAGE_PROJECTS && prev_page_ != PAGE_PROJECTS) OpenProjects();
+  prev_page_ = page_;
   if (deck_) {
     const bool was_busy = files_.busy();
     files_.Step();
+    // a session's layer mutes, once its samples are in
+    if (restore_on_ >= 0 && !files_.busy()) {
+      Post(breaks::CMD_SET_ON, 0, restore_on_);
+      restore_on_ = -1;
+    }
     if (was_busy && !files_.busy()) {
       message_at_ = millis();
       MarkDirty();  // remember the slots' files
@@ -1125,6 +1333,7 @@ void AppBreaks::DrawMenu() const {
     case PAGE_FX: DrawFxPage(); break;
     case PAGE_CV: DrawCvPage(); break;
     case PAGE_SD: DrawSdPage(); break;
+    case PAGE_PROJECTS: DrawProjectsPage(); break;
     case PAGE_SETTINGS: DrawSettings(); break;
     default: DrawSystem(); break;
   }
@@ -1163,6 +1372,10 @@ FLASHMEM void AppBreaks::HandleButtonEvent(const UI::Event &event) {
         if (event.type == UI::EVENT_BUTTON_PRESS) SwitchFirmware(boot_cursor_);
       } else if (page_ == PAGE_SD) {
         if (event.type == UI::EVENT_BUTTON_PRESS) SdAction();
+      } else if (page_ == PAGE_PROJECTS) {
+        if (naming_) { if (event.type == UI::EVENT_BUTTON_PRESS) FinishName(true); }
+        else if (event.type == UI::EVENT_BUTTON_PRESS) ProjectAction(false);
+        else if (event.type == UI::EVENT_BUTTON_LONG_PRESS) ProjectAction(true);
       } else if (event.type == UI::EVENT_BUTTON_PRESS) {
         // tap: back to the top of the loop
         Post(breaks::CMD_RESTART, 0);
@@ -1175,6 +1388,10 @@ FLASHMEM void AppBreaks::HandleButtonEvent(const UI::Event &event) {
       break;
 
     case OC::CONTROL_BUTTON_L:
+      if (naming_) {
+        if (event.type == UI::EVENT_BUTTON_PRESS) FinishName(false);  // cancel
+        break;
+      }
       if (page_ != PAGE_MAIN) {
         if (event.type == UI::EVENT_BUTTON_PRESS) CloseMenu();  // back to the main page
         break;
@@ -1242,6 +1459,13 @@ FLASHMEM void AppBreaks::HandleEncoderEvent(const UI::Event &event) {
       break;
     case PAGE_SD:
       SdScroll(event.value);
+      break;
+    case PAGE_PROJECTS:
+      if (naming_) NameKey(left, event.value);
+      else {
+        prj_cursor_ = constrain(prj_cursor_ + event.value, 0, PrjRows() - 1);
+        prj_msg_ = nullptr;
+      }
       break;
     case PAGE_SETTINGS:
       if (left) {

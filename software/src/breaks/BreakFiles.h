@@ -172,7 +172,8 @@ public:
       if (!f) break;
       const char *n = f.name();
       if (n[0] != '.') {
-        if (f.isDirectory()) Add(n, true);
+        // (the projects folder holds sessions, not samples)
+        if (f.isDirectory()) { if (!at_root() || strcasecmp(n, "PROJECTS")) Add(n, true); }
         else if (IsWav(n)) Add(n, false);
       }
       f.close();

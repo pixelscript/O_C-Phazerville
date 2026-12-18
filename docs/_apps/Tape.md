@@ -106,9 +106,14 @@ and every loop is **its own length**, exactly as long as you recorded it.
 - Press up to **150 ms after** the downbeat and it still counts as on it.
   Tape keeps a short buffer of the input, so the start of the take isn't lost.
 - Loops are whole beats/bars long and stay locked to the clock.
-- **MIDI Start** sends every playing loop back (see Reset below); **Stop**
-  stops the tape (Settings › MIDI start: *follow* or *ignore*).
-- If the clock stops for 2 seconds, Tape carries on in free timing.
+- **MIDI Start** sends every playing loop back (see Reset below) and plays
+  from the downbeat, the motor already at speed; **Stop** stops the tape
+  (Settings › MIDI start: *follow* or *ignore*). The motor's spin-up and
+  slow-down still apply to play and stop from the module.
+- If the clock stops for 2 seconds, Tape carries on in free timing. Loops
+  stay locked through the pause: when a MIDI Start brings the clock back they
+  start on the downbeat, in time, at the tempo the clock had. If the clock
+  comes back without a Start, they carry on unlocked.
 
 **Without clock** everything happens the moment you press. To have later
 loops fit the first one, set **Loop length** to *fit 1st*: loops are then

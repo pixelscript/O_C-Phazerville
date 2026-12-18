@@ -2,6 +2,7 @@
 //   cd software/test/breaks && g++ -O2 -std=c++17 -Wall -I. -o /tmp/bft break_files_test.cpp && /tmp/bft
 #define BREAKS_HOST_TEST
 #include "../../src/breaks/BreakFiles.h"
+#include "../../src/breaks/BreakProjects.h"
 
 #include <cmath>
 #include <cstdio>
@@ -95,6 +96,7 @@ static void TestBrowse() {
   SD.mkdir("/BREAKS");
   SD.mkdir("/BREAKS/170");
   SD.mkdir("/BREAKS/90");
+  SD.mkdir("/BREAKS/PROJECTS");  // sessions, not samples: not listed
   WriteWav("/BREAKS/90/think 98bpm.wav", 44100, 2, 16, 1, 1000, 0.5);
   WriteWav("/BREAKS/90/a.WAV", 44100, 2, 16, 1, 1000, 0.5);
   Fs().files["/BREAKS/90/notes.txt"] = std::make_shared<std::vector<uint8_t>>();
@@ -258,12 +260,48 @@ static void TestMonoAndPool() {
   CHECK(Pool::live.size() == 4u);                // two PCM blocks, two keyframe blocks
 }
 
+
+static void TestProjects() {
+  Fs() = FakeFs();
+  breaks::BreakProjects pr;
+  pr.Scan();
+  CHECK(pr.count() == 0);
+  CHECK(breaks::BreakProjects::MakeDir());
+  CHECK(SD.exists("/BREAKS/PROJECTS"));
+  auto put = [](const char *p) { Fs().files[p] = std::make_shared<std::vector<uint8_t>>(); };
+  put("/BREAKS/PROJECTS/funk set.TXT");
+  put("/BREAKS/PROJECTS/AMEN.TXT");
+  put("/BREAKS/PROJECTS/PROJECT 1.TXT");
+  put("/BREAKS/PROJECTS/readme.md");
+  put("/BREAKS/PROJECTS/a name much too long for us.TXT");
+  pr.Scan();
+  CHECK(pr.count() == 3);
+  CHECK(!strcmp(pr.name(0), "AMEN"));
+  CHECK(!strcmp(pr.name(1), "funk set"));
+  CHECK(pr.Find("FUNK SET") == 1);
+  char n[16];
+  pr.FreshName(n, sizeof(n));
+  CHECK(!strcmp(n, "PROJECT 2"));
+  char t[24] = "  MY  SET   ";
+  breaks::BreakProjects::Tidy(t);
+  CHECK(!strcmp(t, "MY  SET"));
+  char e[8] = "    ";
+  breaks::BreakProjects::Tidy(e);
+  CHECK(!strcmp(e, "PROJECT"));
+  char path[64];
+  breaks::BreakProjects::PathOf("AMEN", path, sizeof(path));
+  CHECK(!strcmp(path, "/BREAKS/PROJECTS/AMEN.TXT"));
+  CHECK(breaks::BreakProjects::kChars[breaks::BreakProjects::CharIndex('q')] == 'Q');
+  CHECK(breaks::BreakProjects::CharIndex('!') == 0);
+}
+
 int main() {
   TestBpmFromName();
   TestBrowse();
   TestLoad();
   TestMonoAndPool();
   TestTails();
+  TestProjects();
   for (auto &kv : Pool::live) std::free(kv.first);
   if (failures) std::printf("%d FAILED\n", failures);
   else std::printf("all passed\n");

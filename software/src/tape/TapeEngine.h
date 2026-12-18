@@ -217,10 +217,14 @@ struct Clock {
   int32_t tick = 0;          // ticks since MIDI Start (or since we joined)
   int32_t seen = 0;
   int32_t n_avg = 0;
+  double held = 0;           // tempo kept through a pause (frames per tick), 0 = none
+  int32_t held_ok = 0;       // ticks since the pause that matched it
 
   static constexpr int kLockTicks = 12;
 
   void Reset() { *this = Clock(); }
+  // the clock went quiet: free timing, but remember the tempo for its return
+  void Pause() { const double p = locked ? period : held; Reset(); held = p; }
 
   // returns true when the tick grid was reset by a MIDI Start
   bool OnTick(double f) {
@@ -229,7 +233,18 @@ struct Clock {
     last_obs = f;
     ++seen;
     if (have_dt) {
-      if (!locked) {
+      if (held > 0) {
+        // back from a pause: two ticks at the old tempo and it's locked again
+        if (fabs(dt - held) < 0.03 * held) {
+          if (++held_ok >= 2) { period = held; locked = true; held = 0; }
+        } else {
+          held = 0;  // a new tempo: learn it
+          n_avg = 1;
+          period = dt;
+        }
+      } else if (locked && dt > 4.0 * period) {
+        // a short pause (a stopped sequencer), not a tick: keep the tempo
+      } else if (!locked) {
         ++n_avg;
         period = (n_avg == 1) ? dt : period + (dt - period) / n_avg;
         if (n_avg >= kLockTicks) locked = true;
@@ -491,7 +506,12 @@ public:
   // now_ timeline) at which the message arrived; usually slightly in the past.
   void OnClockTick(double frame) {
     const double old_pos = (clock_.seen && clock_.period > 0) ? clock_.TickPos((int64_t)frame) : 0.0;
+    const bool fresh = clock_.seen == 0;  // the first tick after a pause (or ever)
     const bool restart = clock_.OnTick(frame);
+    if (fresh && !restart) {
+      // back without a Start: the old tick grid is gone
+      for (int k = 0; k < kTracks; ++k) tracks_[k].synced = false;
+    }
     if (restart) {
       // MIDI Start: the grid restarts at this tick. Playing loops go back to
       // the top; anything recording or armed keeps its place in time.
@@ -508,6 +528,13 @@ public:
       const int64_t since = now_ - (int64_t)llround(frame);
       ResetLoops(since > 0 ? (uint32_t)since : 0);
       restart_valid_ = false;
+      if (start_at_) {
+        // play from the downbeat, the motor already at speed (a spin-up would
+        // leave the loops behind the clock)
+        start_at_ = 0;
+        running_ = true;
+        speed_ = MotorTarget();
+      }
     }
     if (!clock_.locked) return;
     for (int k = 0; k < kTracks; ++k) {
@@ -527,21 +554,25 @@ public:
   }
   void OnClockStart() {
     clock_.start_pending = true;
-    if (follow_transport_) running_ = true;
+    // starts on the first tick (the downbeat), or soon after if none comes
+    if (follow_transport_) start_at_ = now_ + sample_rate_ / 10;
   }
   void OnClockContinue() { if (follow_transport_) running_ = true; }
-  void OnClockStop() { if (follow_transport_) running_ = false; }
+  void OnClockStop() { if (follow_transport_) { running_ = false; start_at_ = 0; } }
 
   // Process one block of stereo audio. Inputs may be null (silence).
   void Process(const int16_t *in_l, const int16_t *in_r, int16_t *out_l, int16_t *out_r, int n) {
-    // clock gone quiet for 2 s: fall back to free timing
+    if (start_at_ && now_ >= start_at_) {  // MIDI Start with no tick after it
+      start_at_ = 0;
+      running_ = true;
+    }
+    // clock gone quiet for 2 s: free timing. Loops stay marked as synced, and
+    // the next tick decides: a MIDI Start re-anchors them, anything else not
     if (clock_.seen && (double)now_ - clock_.last_obs > 2.0 * sample_rate_) {
-      clock_.Reset();
+      clock_.Pause();
       restart_valid_ = false;
-      for (int k = 0; k < kTracks; ++k) {
-        tracks_[k].synced = false;
+      for (int k = 0; k < kTracks; ++k)
         if (tracks_[k].armed && tracks_[k].arm_clock) tracks_[k].armed = false;
-      }
     }
 
     if (undo_.job) RunSwapJob();
@@ -595,14 +626,12 @@ public:
       }
 
       // the motor: glide toward the set speed (or to a stop)
-      float target = running_ ? speed_set_ * speed_mul_ : 0.0f;
-      target = target > kMaxSpeed ? kMaxSpeed : (target < -kMaxSpeed ? -kMaxSpeed : target);
+      const float target = MotorTarget();
       if (rev_locked_) {
         // in time: the tape always runs forward; the direction only turns
         // the playback head round (gliding with the motor)
         const float dir_target = speed_set_ < 0 ? -1.0f : 1.0f;
         dir_ = Glide(dir_, dir_target);
-        target = target < 0 ? -target : target;
       }
       if (motor_slew_ <= 0.0f) {
         speed_ = target;
@@ -704,6 +733,7 @@ private:
   uint32_t master_length_ = 0;
   int64_t now_ = 0;
   bool running_ = true;
+  int64_t start_at_ = 0;     // MIDI Start: play from here if no tick comes first
   bool monitor_ = true;
   bool follow_transport_ = true;
   Quantize quantize_ = Q_OFF;
@@ -1578,6 +1608,14 @@ private:
       p[0] = (int16_t)((p[0] * g) >> 15);
       p[1] = (int16_t)((p[1] * g) >> 15);
     }
+  }
+
+  // the speed the motor glides toward (0 when stopped)
+  float MotorTarget() const {
+    float t = running_ ? speed_set_ * speed_mul_ : 0.0f;
+    t = t > kMaxSpeed ? kMaxSpeed : (t < -kMaxSpeed ? -kMaxSpeed : t);
+    if (rev_locked_ && t < 0) t = -t;  // in time the tape always runs forward
+    return t;
   }
 
   // Pull synced loops back into phase with the clock if they have drifted.

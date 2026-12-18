@@ -62,6 +62,7 @@ static inline int16_t Sat16(int32_t x) {
 struct Clock {
   bool locked = false;
   bool start_pending = false;
+  bool gap = false;      // set when ticks resumed after a pause (the user clears it)
   double period = 0;     // frames per tick
   double grid = 0;       // frame of tick `tick` (smoothed)
   double last_obs = -1e18;
@@ -80,7 +81,9 @@ struct Clock {
     last_obs = f;
     ++seen;
     if (have_dt) {
-      if (!locked) {
+      if (period > 0 && dt > 4.0 * period) {
+        gap = true;  // a pause (a stopped sequencer), not a tick: keep the tempo
+      } else if (!locked) {
         ++n_avg;
         period = (n_avg == 1) ? dt : period + (dt - period) / n_avg;
         if (n_avg >= LockTicks()) locked = true;
@@ -183,6 +186,8 @@ enum CommandType : uint8_t {
   CMD_CLEAR_LENGTH, // forget the length the triggers set
   CMD_TOGGLE,       // arg = slot: layer mode, mute / unmute (as the Switch setting says)
   CMD_FOCUS,        // arg = slot: the one the screen and CV outs follow (layer mode)
+  CMD_WAIT_START,   // stop, and start on the first MIDI Start, clock tick or loop trigger
+  CMD_SET_ON,       // arg = mask: layer mode, the slots that play (a session's)
 };
 
 struct Command {
@@ -285,7 +290,21 @@ public:
         break;
       case CMD_TRANSPORT:
         running_ = c.arg != 0;
+        waiting_ = false;
+        start_at_ = 0;
+        trig_fresh_ = true;
         if (running_) ReplanAll();
+        break;
+      case CMD_SET_ON:
+        on_ = (uint32_t)c.arg & ((1u << kSlots) - 1);
+        pending_toggle_ = 0;
+        for (int k = 0; k < kSlots; ++k)
+          if ((on_ >> k) & 1) layers_[k].Replan();
+        break;
+      case CMD_WAIT_START:
+        running_ = false;
+        waiting_ = true;
+        trig_fresh_ = true;
         break;
       case CMD_RESTART: Restart(); break;
       case CMD_REROLL: seed_ = Hash(seed_, 0x5eed); break;
@@ -309,7 +328,12 @@ public:
   void OnLoopTrigger(double frame) {
     const double dt = frame - last_trig_;
     last_trig_ = frame;
-    if (dt > 0.05 * sr_ && dt < 16.0 * sr_) {
+    if (waiting_) StartNow();
+    // the first trigger after a stop or a clock pause only marks the top:
+    // the length (and tempo) it set before stands until a full loop is measured
+    if (trig_fresh_) {
+      trig_fresh_ = false;
+    } else if (dt > 0.05 * sr_ && dt < 16.0 * sr_) {
       trig_dt_ = dt;
       trig_valid_ = true;
       if (Source() != TEMPO_TRIG) {
@@ -333,19 +357,40 @@ public:
   }
 
   void OnMidiTick(double frame) {
-    if (midi_.OnTick(frame)) {
-      if (midi_start_) Restart(0.0);  // MIDI Start: back to the top on the downbeat
-      midi_start_ = false;
+    const bool restart = midi_.OnTick(frame);
+    if (midi_.gap) { midi_.gap = false; trig_fresh_ = true; }
+    if (restart && midi_start_) {
+      // MIDI Start: back to the top on the downbeat, and play from there
+      if (src_ != TEMPO_CLOCK) clock_origin_ = 0.0;
+      if (start_at_) { running_ = true; start_at_ = 0; }
+      Restart(0.0);
     }
+    midi_start_ = false;
+    if (waiting_) StartNow();
   }
   void OnMidiStart() {
     midi_.start_pending = true;
     midi_start_ = true;
-    if (params_[P_FOLLOW]) running_ = true;
+    trig_fresh_ = true;
+    if (params_[P_FOLLOW] || waiting_) {
+      // starts on the first tick (the downbeat), or soon after if none comes
+      waiting_ = false;
+      start_at_ = now_ + (uint64_t)(0.1 * sr_);
+    }
   }
-  void OnMidiContinue() { if (params_[P_FOLLOW]) running_ = true; }
-  void OnMidiStop() { if (params_[P_FOLLOW]) running_ = false; }
-  void OnClockPulse(double frame) { pulse_.OnTick(frame); }
+  void OnMidiContinue() {
+    trig_fresh_ = true;
+    if (params_[P_FOLLOW] || waiting_) { waiting_ = false; running_ = true; }
+  }
+  void OnMidiStop() {
+    trig_fresh_ = true;
+    if (params_[P_FOLLOW]) { running_ = false; start_at_ = 0; }
+  }
+  void OnClockPulse(double frame) {
+    pulse_.OnTick(frame);
+    if (pulse_.gap) { pulse_.gap = false; trig_fresh_ = true; }
+    if (waiting_) StartNow();
+  }
 
   // ---- audio: int16 out (host tests), or float, full scale +/-1 (the codec on
   // main-dev: no 16-bit rounding after the effects)
@@ -363,6 +408,11 @@ public:
   }
 
   template <typename Store> void Run(int n, Store store) {
+    if (start_at_ && now_ >= start_at_) {  // MIDI Start with no tick after it
+      start_at_ = 0;
+      running_ = true;
+      Restart();
+    }
     UpdateTempo(n);
     const double dbeat = bpm_ / (60.0 * sr_);
     const float vol = Clamp01((params_[P_VOLUME] + mods_.add[P_VOLUME]) * 0.001f);
@@ -415,7 +465,9 @@ public:
   int pending_slot() const { return pending_slot_; }
   bool layer_on(int s) const { return Layered() ? (on_ >> s) & 1 : s == slot_; }
   bool toggle_pending(int s) const { return (pending_toggle_ >> s) & 1; }
+  uint32_t on_mask() const { return on_; }         // layer mode: the slots that play
   bool running() const { return running_; }
+  bool waiting() const { return waiting_ || start_at_; }  // stopped until a start comes
   bool playing() const { return playing_; }
   float bpm() const { return (float)bpm_; }
   TempoSrc tempo_source() const { return src_; }
@@ -523,8 +575,11 @@ private:
   TempoSrc src_ = TEMPO_INTERNAL;
   Clock midi_, pulse_;
   bool midi_start_ = false;
+  bool waiting_ = false;     // stopped until a MIDI Start, clock tick or loop trigger
+  uint64_t start_at_ = 0;    // MIDI Start: play from here if no tick comes first
   double last_trig_ = -1e18, trig_dt_ = 0;
   bool trig_valid_ = false;
+  bool trig_fresh_ = true;   // the next loop trigger only marks the top (no measure)
   double trig_len_ = 0;      // loop length from triggers (beats), 0 = none
 
   // slots
@@ -642,6 +697,13 @@ private:
     }
     if (bpm_ < 20.0) bpm_ = 20.0;
     if (bpm_ > 400.0) bpm_ = 400.0;
+  }
+
+  // the first start after CMD_WAIT_START
+  void StartNow() {
+    waiting_ = false;
+    running_ = true;
+    Restart();
   }
 
   // ---- loop and slices

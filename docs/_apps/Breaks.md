@@ -44,6 +44,11 @@ settings or presets. Its own settings live on the SD card in
 `/BREAKS/SETTINGS.TXT`, which also remembers which file each slot had, so the
 slots load again when you power on.
 
+At power-on Breaks loads the last session but **waits** (the header shows
+*WAIT*). It starts on the first of: MIDI Start, a MIDI or pulse clock tick, a
+loop trigger, or holding **Z**. If your sequencer sends clock while it's
+stopped, Breaks will start as soon as it hears it.
+
 ### Samples
 
 Put WAV files anywhere under `/BREAKS/` on the SD card. Folders are just for
@@ -116,7 +121,7 @@ small block at the far right means the output limiter is working.
 **A / B** step through the pages, **X / Y** pick the slot the SD page loads
 into. **Left push** goes back to the main page.
 
-Pages: **FX**, **CV**, **SD**, **SET** (settings), **SYS** (system). On the FX
+Pages: **FX**, **CV**, **SD**, **PRJ** (projects), **SET** (settings), **SYS** (system). On the FX
 page the left encoder moves the cursor and the right encoder changes the value
 under it; on the SD page either encoder scrolls.
 
@@ -126,8 +131,10 @@ under it; on the SD page either encoder scrolls.
 that is running:
 
 1. **MIDI clock** (Settings › Clock in picks the port: DIN, USB device, USB
-   host or any). MIDI Start brings the loop back to the top on the downbeat,
-   and Start / Stop run the transport (Settings › MIDI start).
+   host or any). MIDI Start brings the loop back to the top and plays from the
+   downbeat, and Start / Stop run the transport (Settings › MIDI start). The
+   tempo holds while the clock is stopped, so after a Start the loop is on
+   the beat at once.
 2. A **pulse clock** on a gate input given the *clock* job (Settings › TR1-4;
    TR2 by default). Settings › Clock PPQN says how many pulses make a beat.
 3. The **loop trigger** (TR1 by default), when no clock is running: the time
@@ -138,6 +145,26 @@ that is running:
 the time between two triggers **sets the loop length**, rounded to ¼, ½, 1, 2,
 4 … 64 beats. Without a trigger, the loop is Settings › Length long (the whole
 sample by default). Changing Length forgets the triggers' length.
+
+After a stop (MIDI Stop, Z, or the clock pausing) the first trigger only
+restarts the loop: the length and tempo the triggers set before stay until the
+next trigger measures a full loop.
+
+### Projects
+
+The **PRJ** page saves the whole session under a name: the four slots'
+samples, their levels and which are on, layer mode, the FX, shuffle, tempo
+and sync settings, and the CV assignments. Projects are kept in
+`/BREAKS/PROJECTS` as text files (the SD page doesn't list that folder).
+
+- **+ Save new project**, then **Z**: name it. The left encoder moves along the
+  name, the right encoder changes the letter, **Z** saves, **left push**
+  cancels. A name that's taken asks first.
+- On a project, **Z** twice loads it. Samples that are already in the same
+  slot keep playing; the rest load in.
+- On a project, **hold Z** twice saves the current session over it.
+
+The project you loaded or saved last is marked with \*.
 
 ### Layers
 
